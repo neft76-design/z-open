@@ -159,7 +159,7 @@ var globalUI *installerUI
 func main() {
 	runtime.LockOSThread()
 
-	uninstallFlag := flag.Bool("uninstall", false, "uninstall SNC Nexus cleanly")
+	uninstallFlag := flag.Bool("uninstall", false, "uninstall Z Open cleanly")
 	silentFlag := flag.Bool("silent", false, "run without interactive GUI")
 	dirFlag := flag.String("dir", defaultInstallDir, "target installation directory")
 	noDesktopFlag := flag.Bool("no-desktop", false, "skip desktop shortcut")
@@ -226,7 +226,7 @@ func relaunchSelfElevated() {
 	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exe))
 	r1, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(filePtr)), uintptr(unsafe.Pointer(paramPtr)), uintptr(unsafe.Pointer(dirPtr)), swShow)
 	if r1 <= 32 {
-		showMsgBox(0, "Установщик SNC Nexus", "Для установки и настройки службы Windows требуются права Администратора.", mbIconError)
+		showMsgBox(0, "Установщик Z Open", "Для установки и настройки службы Windows требуются права Администратора.", mbIconError)
 	}
 }
 
@@ -252,10 +252,10 @@ func (u *installerUI) run() int {
 	}
 	hCursor, _, _ := procLoadCursorW.Call(0, 32512)
 
-	clsName, _ := windows.UTF16PtrFromString("SNCNexusSetupWnd")
-	title := "Установка SNC Nexus — Изолированный VPN-клиент"
+	clsName, _ := windows.UTF16PtrFromString("ZOpenSetupWnd")
+	title := "Установка Z Open v1.0.0 — Изолированный VPN и DPI-Direct"
 	if u.uninstallMode {
-		title = "Удаление SNC Nexus"
+		title = "Удаление Z Open"
 	}
 	titlePtr, _ := windows.UTF16PtrFromString(title)
 
@@ -348,11 +348,11 @@ func setupWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		if errTxt != "" {
 			setWndText(u.lblStatus, "Ошибка: "+errTxt)
 			_, _, _ = procEnableWindow.Call(u.btnAction, 1)
-			showMsgBox(hwnd, "SNC Nexus Setup", errTxt, mbIconError)
+			showMsgBox(hwnd, "Z Open Setup", errTxt, mbIconError)
 		} else {
 			setWndText(u.lblStatus, txt)
 			setWndText(u.btnClose, "Готово")
-			showMsgBox(hwnd, "SNC Nexus Setup", txt, mbIconInfo)
+			showMsgBox(hwnd, "Z Open Setup", txt, mbIconInfo)
 			_, _, _ = procPostQuitMessage.Call(0)
 		}
 		return 0
@@ -367,27 +367,27 @@ func setupWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 func (u *installerUI) createControls(hwnd uintptr) {
 	u.hwnd = hwnd
 	if u.uninstallMode {
-		hTitle := u.addCtrl(0, "STATIC", "Удаление SNC Nexus и очистка сетевых фильтров", 24, 18, 500, 26, 0, 0)
+		hTitle := u.addCtrl(0, "STATIC", "Удаление Z Open и очистка сетевых фильтров", 24, 18, 500, 26, 0, 0)
 		_, _, _ = procSendMessageW.Call(hTitle, wmSetFont, u.hBoldFont, 1)
-		u.addCtrl(0, "STATIC", "Служба SNCNetworkController и все WFP-барьеры SNC будут полностью удалены.\nШтатные сетевые драйверы и маршруты Windows останутся в обычном режиме.", 24, 52, 500, 40, 0, 0)
+		u.addCtrl(0, "STATIC", "Служба SNCNetworkController и все WFP-барьеры будут полностью удалены.\nШтатные сетевые драйверы и маршруты Windows останутся в обычном режиме.", 24, 52, 500, 40, 0, 0)
 
 		u.chkRemData = u.addCtrl(0, "BUTTON", "Удалить также сохранённые профили и логи (C:\\ProgramData\\SNC-Client)", 24, 108, 500, 24, bsAutoCheckBox|wsTabStop, idChkRemoveDat)
 		u.progress = u.addCtrl(0, "msctls_progress32", "", 24, 154, 496, 20, 0, idProgress)
 		u.lblStatus = u.addCtrl(0, "STATIC", "Нажмите «Удалить», чтобы полностью деактивировать и удалить клиент.", 24, 186, 496, 36, 0, idLblStatus)
-		u.btnAction = u.addCtrl(0, "BUTTON", "Удалить SNC Nexus", 268, 270, 142, 32, bsDefPushButton|wsTabStop, idBtnAction)
+		u.btnAction = u.addCtrl(0, "BUTTON", "Удалить Z Open", 268, 270, 142, 32, bsDefPushButton|wsTabStop, idBtnAction)
 		u.btnClose = u.addCtrl(0, "BUTTON", "Отмена", 420, 270, 100, 32, bsPushButton|wsTabStop, idBtnClose)
 		return
 	}
 
-	hTitle := u.addCtrl(0, "STATIC", "SNC Nexus — Установка клиента изолированных VPN-пулов", 24, 18, 500, 26, 0, 0)
+	hTitle := u.addCtrl(0, "STATIC", "Z Open — Установка клиента изолированных VPN-пулов", 24, 18, 500, 26, 0, 0)
 	_, _, _ = procSendMessageW.Call(hTitle, wmSetFont, u.hBoldFont, 1)
-	u.addCtrl(0, "STATIC", "Двухдвижковый VPN-клиент (Xray + sing-box): системный режим при загрузке ОС, Белый список РФ и Split-DNS.\nПосле установки слоты пулов пусты; служба не активируется до создания первого пула.", 24, 48, 500, 42, 0, 0)
+	u.addCtrl(0, "STATIC", "Двухдвижковый VPN-клиент (Xray + sing-box) с DPI-Direct (Zapret): системный режим, Белый список РФ и Split-DNS.\nПосле установки слоты пулов пусты; служба не активируется до создания первого пула.", 24, 48, 500, 42, 0, 0)
 
 	u.addCtrl(0, "STATIC", "Папка установки:", 24, 100, 160, 20, 0, 0)
 	u.editDir = u.addCtrl(wsExClientEdge, "EDIT", u.installDir, 24, 122, 496, 24, esAutoHScroll|wsTabStop, idEditDir)
 	u.chkDesktop = u.addCtrl(0, "BUTTON", "Создать ярлык на Рабочем столе", 24, 156, 280, 22, bsAutoCheckBox|wsTabStop, idChkDesktop)
 	_, _, _ = procSendMessageW.Call(u.chkDesktop, bmSetCheck, bstChecked, 0)
-	u.chkLaunch = u.addCtrl(0, "BUTTON", "Запустить SNC Nexus после установки (настроить пул)", 24, 182, 460, 22, bsAutoCheckBox|wsTabStop, idChkLaunch)
+	u.chkLaunch = u.addCtrl(0, "BUTTON", "Запустить Z Open после установки (настроить пул)", 24, 182, 460, 22, bsAutoCheckBox|wsTabStop, idChkLaunch)
 	_, _, _ = procSendMessageW.Call(u.chkLaunch, bmSetCheck, bstChecked, 0)
 
 	u.progress = u.addCtrl(0, "msctls_progress32", "", 24, 214, 496, 18, 0, idProgress)
@@ -442,7 +442,7 @@ func (u *installerUI) startAction() {
 				InstallDir:     u.installDir,
 				RemoveUserData: remData,
 			}, report)
-			u.finishAction("SNC Nexus успешно удалён. Сетевой стек Windows в штатном режиме.", err)
+			u.finishAction("Z Open успешно удалён. Сетевой стек Windows в штатном режиме.", err)
 		}()
 		return
 	}
@@ -456,7 +456,7 @@ func (u *installerUI) startAction() {
 			DesktopShortcut: withDesktop,
 			LaunchAfter:     launchAfter,
 		}, report)
-		u.finishAction("Установка SNC Nexus завершена.\nСлужбы деактивированы до настройки первого пула в мастере запуска.", err)
+		u.finishAction("Установка Z Open v1.0.0 завершена.\nСлужбы деактивированы до настройки первого пула в мастере запуска.", err)
 	}()
 }
 

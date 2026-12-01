@@ -45,11 +45,11 @@ func main() {
 
 	app, err := NewNexusApp(*dataDirFlag)
 	if err != nil {
-		log.Fatalf("SNC Nexus init failed: %v", err)
+		log.Fatalf("Z Open init failed: %v", err)
 	}
 
 	err = wails.Run(&options.App{
-		Title:     "SNC Nexus",
+		Title:     "Z Open",
 		Width:     1260,
 		Height:    820,
 		MinWidth:  980,
@@ -71,7 +71,7 @@ func main() {
 				DarkModeBorderInactive:   wailswin.RGB(30, 41, 59),
 				DarkModeTitleText:        wailswin.RGB(226, 232, 240),
 			},
-			WebviewUserDataPath: filepath.Join(os.Getenv("LOCALAPPDATA"), "SNC-Nexus-WebView2"),
+			WebviewUserDataPath: filepath.Join(os.Getenv("LOCALAPPDATA"), "Z-Open-WebView2"),
 		},
 		Bind: []any{app},
 	})

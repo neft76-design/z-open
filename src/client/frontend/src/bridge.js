@@ -70,4 +70,8 @@ export const api = {
   getZapretProbeStatus: () => callBackend('GetZapretProbeStatus'),
   setZapretPresetEnabled: (groupId, enabled) => callBackend('SetZapretPresetEnabled', groupId, !!enabled),
   resetZapretPreset: (groupId) => callBackend('ResetZapretPreset', groupId),
+  getAboutInfo: () => callBackend('GetAboutInfo'),
+  checkAppUpdate: () => callBackend('CheckAppUpdate'),
+  downloadAndInstallAppUpdate: () => callBackend('DownloadAndInstallAppUpdate'),
+  openExternalURL: (url) => callBackend('OpenExternalURL', url),
 }

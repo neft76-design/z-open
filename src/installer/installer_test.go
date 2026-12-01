@@ -23,8 +23,8 @@ func TestValidateInstallDirAndExtractPayload(t *testing.T) {
 	if _, err := validateInstallDir(`C:\Windows\System32\snc`); err == nil {
 		t.Fatal("expected error installing into Windows directory")
 	}
-	validDir, err := validateInstallDir(`C:\Program Files\SNC Nexus`)
-	if err != nil || validDir != `C:\Program Files\SNC Nexus` {
+	validDir, err := validateInstallDir(`C:\Program Files\Z Open`)
+	if err != nil || validDir != `C:\Program Files\Z Open` {
 		t.Fatalf("unexpected valid dir result: %q err=%v", validDir, err)
 	}
 

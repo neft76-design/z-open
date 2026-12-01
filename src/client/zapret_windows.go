@@ -377,7 +377,7 @@ func (a *NexusApp) CheckZapretUpdate() (ZapretUpdateInfo, error) {
 		a.storeZapretUpdate(info)
 		return info, err
 	}
-	req.Header.Set("User-Agent", "SNC-Nexus/1.0")
+	req.Header.Set("User-Agent", "Z-Open/1.0.0")
 	req.Header.Set("Accept", "application/vnd.github+json")
 
 	client := &http.Client{Timeout: 14 * time.Second}
@@ -749,7 +749,7 @@ func downloadFileWithSHA256(rawURL, dstPath string, timeout time.Duration) (stri
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "SNC-Nexus/1.0")
+	req.Header.Set("User-Agent", "Z-Open/1.0.0")
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -765,8 +765,8 @@ func downloadFileWithSHA256(rawURL, dstPath string, timeout time.Duration) (stri
 	}
 	defer f.Close()
 	h := sha256.New()
-	// Cap archive download at 64 MB for safety.
-	if _, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 64*1024*1024)); err != nil {
+	// Cap archive/installer download at 128 MB for safety.
+	if _, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 128*1024*1024)); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

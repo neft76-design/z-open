@@ -3,13 +3,14 @@ import {
   Shield, ShieldAlert, ShieldCheck, Layers, Server, AppWindow, Terminal,
   Plus, Play, Pause, Square, Trash2, ClipboardPaste, FileUp, RefreshCw,
   Activity, FolderOpen, Search, Zap, Download, Lock, AlertTriangle,
-  Settings, PowerOff, CheckCircle2, Globe, Route, RotateCcw, ListFilter, Edit3
+  Settings, PowerOff, CheckCircle2, Globe, Route, RotateCcw, ListFilter, Edit3, Info
 } from 'lucide-react'
 import { api } from './bridge'
 import Sparkline from './components/Sparkline'
 import ManualServerModal from './components/ManualServerModal'
 import CreatePoolModal from './components/CreatePoolModal'
 import ZapretPanel from './components/ZapretPanel'
+import AboutPanel from './components/AboutPanel'
 
 const COLOR_STYLES = {
   cyan: {
@@ -206,12 +207,15 @@ export default function App() {
               ? 'border-cyan-400/60 shadow-lg shadow-cyan-500/25'
               : 'border-slate-700/80 opacity-85'
           }`}>
-            <img src="/favicon.png" alt="SNC Nexus" className="w-full h-full object-cover" />
+            <img src="/favicon.png" alt="Z Open" className="w-full h-full object-cover" />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <span className="font-bold tracking-wider text-base bg-gradient-to-r from-cyan-300 via-sky-200 to-violet-300 bg-clip-text text-transparent">
-                SNC NEXUS
+                Z OPEN
+              </span>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 border border-slate-700 text-slate-300">
+                v{state?.app_version || '1.0.0'}
               </span>
               <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-cyan-300">
                 {sysWide ? 'ГЛОБАЛЬНЫЙ VPN · ПРИ СТАРТЕ ОС' : 'ТОЧЕЧНЫЙ РЕЖИМ · ПО ПРИЛОЖЕНИЯМ'}
@@ -257,6 +261,31 @@ export default function App() {
           )}
         </div>
       </header>
+
+      {/* Z Open App Update Offer Banner on Startup */}
+      {state?.app_update?.update_available && tab !== 'about' && (
+        <div className="px-5 py-2 bg-cyan-950/70 border-b border-cyan-400/40 flex items-center justify-between text-xs text-cyan-100">
+          <div className="flex items-center gap-2">
+            <Download className="w-3.5 h-3.5 text-cyan-300" />
+            Доступна новая версия Z Open: <span className="font-mono font-semibold">v{state.app_update.current_version} → {state.app_update.latest_version}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setTab('about')}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+            >
+              Подробнее
+            </button>
+            <button
+              disabled={!!busyAction || state.app_update.downloading}
+              onClick={() => runAction('Обновление Z Open...', () => api.downloadAndInstallAppUpdate())}
+              className="px-3 py-1 rounded-lg bg-cyan-400 text-slate-950 font-semibold hover:bg-cyan-300 disabled:opacity-50"
+            >
+              Установить обновление
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Zapret Update Offer Banner on Startup */}
       {state?.zapret?.update?.update_available && tab !== 'zapret' && (
@@ -312,6 +341,7 @@ export default function App() {
               { id: 'domains', label: 'Домены и сайты', icon: Globe, count: (state?.domain_routing?.groups?.length || 0) + (state?.domain_routing?.zone_rules?.length || 0) + (state?.domain_routing?.site_rules?.length || 0) },
               { id: 'logs', label: 'Диагностика и логи', icon: Terminal },
               { id: 'settings', label: 'Настройки', icon: Settings },
+              { id: 'about', label: 'О программе', icon: Info, count: state?.app_update?.update_available ? 'UPD' : undefined },
             ].map((item) => {
               const Icon = item.icon
               const active = tab === item.id
@@ -362,6 +392,15 @@ export default function App() {
               notify={notify}
               refreshState={refreshState}
               busyAction={busyAction}
+            />
+          )}
+
+          {tab === 'about' && (
+            <AboutPanel
+              state={state}
+              notify={notify}
+              refreshState={refreshState}
+              setTab={setTab}
             />
           )}
 

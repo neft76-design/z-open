@@ -1,24 +1,54 @@
-# Secure Network Controller
+# Z Open
 
-Проектирование Windows 11 x64-приложения для управления маршрутами приложений, VPN и DNS с приоритетом предотвращения случайного выхода защищённого трафика напрямую.
+**Версия:** `1.0.0`  
+**Автор:** Vivaldi  
+**Репозиторий:** `https://github.com/neft76-design/z-open`  
+**Платформа:** Windows 11 x64
 
-**Состояние (26.11.2026):** собран футуристический настольный VPN-клиент **SNC Nexus** (`SNC-Client.exe` на Wails v2 + React 18 + Tailwind CSS, русскоязычный интерфейс) поверх многопулового контроллера изоляции трафика [D27–D28](docs/planning/DECISIONS.md):
-- **Двухдвижковое ядро (`xray.exe` + [`snc-singbox.exe`](src/singbox-worker/main.go)):** поддержка `VLESS` (`xhttp`/`tcp`/`ws`/`grpc`/`httpupgrade`/`TLS`/`Reality`), `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `TUIC`, `WireGuard`, `AmneziaWG 1.0/2.0` (`.conf` и URI), `SOCKS5`, `HTTP/HTTPS`, импорт подписок (Base64/JSON/текст/буфер/файлы) и хранение URI исключительно под защитой Windows DPAPI;
-- **Динамические изолированные пулы и фильтр приложений:** создание до 4 одновременных пулов (`SNC-Pool1..4-TUN` на `Wintun`) + пул `DIRECT`, подбор запущенных/установленных программ (реестр + Пуск) и произвольных `.exe`, ручной выбор сервера и протокола, график трафика в реальном времени и системный трей;
-- **Сборка и тестирование:** собраны и протестированы (`go vet`, `go test -count=1 ./...`, `npm run build`) все модули (`core`, `drivers/wfp`, `service`, `transports/xray`, `snc-singbox`, `snc-client`, `ui`, `teststand`); комплект [`artifacts/snc-client`](artifacts/snc-client) и архив [`artifacts/snc-client.zip`](artifacts/snc-client.zip) упакованы скриптом [`build-client.ps1`](scripts/client/build-client.ps1). На рабочем хосте сетевые службы клиента не запускались. В авторизованной VM Windows 11 с откатом `RestoreStatus=Success` выполнен прогон `C1–C4` ([отчёт](artifacts/win11-client-verification-979410fd47494608b583bcf7df6666ec.json)): подтверждены `SNC-Client.exe --self-check`, `validate-config` для `VLESS`/`VMess`/`SOCKS5`/`AmneziaWG`/`WireGuard`/`Hysteria2`/`TUIC`, одновременная работа `xray` + `snc-singbox` под WFP и чистое удаление (`total_snc_filters=0`); опечатка проверки поля `secret_dpapi` в [exercise-client.ps1](scripts/vm/guest/exercise-client.ps1) исправлена. Визуальная проверка GUI внутри VM выполняется вручную.
+**Z Open** (ядро *Secure Network Controller*) — настольный VPN- и DPI-клиент с жёсткой ядерной изоляцией пулов на базе Windows Filtering Platform (WFP), адаптеров `Wintun`, двухдвижкового транспорта (`Xray-core` + `sing-box`) и параллельного контура `DPI-Direct` на базе `Flowseal/zapret-discord-youtube`.
 
-Ниже приведены ранее подтверждённые результаты базового многопулового контроллера (25.11.2026):
-- до 4 одновременных изолированных VPN-пулов на отдельных интерфейсах `Wintun` и `XTLS/Xray-core` (`vless://` XHTTP/Reality/WS/gRPC, `trojan://`, `ss://`) при сохранении штатного `DIRECT`-интернета Windows для непривязанных приложений;
-- ядерный fail-closed барьер WFP (`BOOTTIME` + `PERSISTENT`, по-пуловые динамические сессии на `IP_LOCAL_INTERFACE`, ранняя служба `SNCNetworkController`, автоподхват `ProcessWatcher` по приложениям и `Service SID` и разделяемая память с поддержкой `AppContainer`/`LPAC`);
-- x64/x86 ширма окружения [`snc_env_guard.c`](src/shield/snc_env_guard.c) и кросс-архитектурные инжекторы [`snc_inject_helper.c`](src/shield/snc_inject_helper.c) (с поддержкой песочницы Chromium/Edge и безопасным пропуском процессов с `ACG`/`CIG`);
-- аутентифицированный Named Pipe IPC [`src/ipc`](src/ipc/pipe_windows.go), нативное Win32-приложение управления с треем [`src/ui`](src/ui/main_windows.go) (`snc-ui.exe`) и автономный комплект для отдельного физического тестового ПК ([руководство](docs/planning/PHYSICAL_PC_TEST_GUIDE.md)).
+---
 
-На хосте без изменения сети и WFP собраны `snc-service.exe`, `snc-ui.exe`, `snc-probe*.exe`, `snc-inject-*.exe` и `snc-env-guard*.dll`, пройдены `go vet ./...` и все модульные тесты `go test -count=1 ./...` (`core`, `drivers/wfp`, `service`, `transports/xray`, `ui`). В авторизованной VM Windows 11 с чистым откатом к контрольной точке `ae365d7d-28c9-4603-adc0-60fcf0b0deff` подтверждены базовые тесты с дологинным автозапуском `T10` ([базовый отчёт](artifacts/win11-d27-verification-a642841695cd4a76abe15c5495ef5ce7.json)), усиление `H1–H6` ([отчёт H1–H6](artifacts/win11-d27-hardening-bd60d66275de4331b72dc46907dfcd24.json)), устойчивость и штатная песочница Microsoft Edge по HTTP/HTTPS `H6–H9` ([отчёт H6–H9](artifacts/win11-d27-resilience-08e33be8b1fe48cb82b0bbd2d105c7c4.json)) и одновременная многопуловая работа `M1–M4` ([отчёт M1–M4](artifacts/win11-d28-multipool-5a66786a56a24e5c81e5c831002fd632.json)). Интерактивная проверка UI и реального Wi-Fi / сна-гибернации отнесена к этапу отдельного физического тестового ПК ([PROGRESS.md](docs/planning/PROGRESS.md)).
+## Ключевые возможности
 
-Ограничения работы: [AGENTS.md](AGENTS.md). Ход работы и открытые блокеры: [PROGRESS.md](docs/planning/PROGRESS.md).
+- **До 4 одновременных изолированных VPN-пулов (`SNC-Pool1..4-TUN`)** + явный `DIRECT` + параллельный **`DPI-Direct`**.
+- **Системный режим по умолчанию:** при старте Windows весь трафик идёт через `pool1`, тогда как **Белый список РФ** (домены, CDN и 18 десктопных приложений включая MAX, Яндекс, VK, банки, Госуслуги, ЭЦП) выходит напрямую с защищённым Split-DNS (`77.88.8.8` для `DIRECT`, `1.1.1.1` через VPN для остального трафика).
+- **Мультипротокольность и DPAPI:** `VLESS` (`xhttp`/`tcp`/`ws`/`grpc`/`httpupgrade`/`TLS`/`Reality`), `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `TUIC`, `WireGuard`, `AmneziaWG 1.0/2.0`, `SOCKS5`, `HTTP/HTTPS`. Ключи и URI шифруются через Windows DPAPI (`LocalMachine`).
+- **Параллельный контур `DPI-Direct` (Zapret / Flowseal):**
+  - докачивается и обновляется отдельно с официального релиза `Flowseal/zapret-discord-youtube` (включая проверку обновлений);
+  - жёстко привязан к физическому адаптеру (`--wf-iface` + `--ipset-exclude`) и не затрагивает VPN-туннели и Белый список РФ;
+  - готовые встроенные пресеты **YouTube** (26 доменов + клиенты) и **Discord** (24 домена + клиенты + UDP-голос `19294–19344, 50000–50100`); при выключенном `DPI-Direct` безопасно откатывается в VPN `pool1`;
+  - ручной выбор всех стратегий Flowseal и нативный **Быстрый** / **Глубокий** автоподбор поверх работающего VPN (через `IP_UNICAST_IF`) с проверкой `TLS 1.2`, `TLS 1.3` и теста зависания на 16–20 КБ.
+- **Раздел «О программе» и обновление версий Z Open:** проверка новых релизов на GitHub (`neft76-design/z-open`), верификация SHA-256 и установка новой версии с перечнем всех модулей сборки.
 
-Структура: `docs/research` — источники и аудит, `docs/architecture` — проект и границы защиты, `docs/planning` — решения, этапы и испытания, `docs/ui` — интерфейс; `src`, `tests`, `scripts` и `config/examples` зарезервированы для будущих этапов. Локальные результаты помещаются в игнорируемый `artifacts/`.
+---
 
-Для навигации начните с [исследования uplink](docs/research/IMPLEMENTABLE_UPLINK.md), [исследования SG2](docs/research/SG2_PROVENANCE_FEASIBILITY.md), [технического заключения](docs/research/PHYSICAL_ISOLATION_FEASIBILITY.md), [результатов прототипа](docs/research/PROTOTYPE_RESULTS.md) и [текущего статуса](docs/planning/PROGRESS.md). Предыдущие планы сохранены как исторический материал; GUI и разработка полноценного приложения сейчас не поручены.
+## Модули в сборке
 
-Конечный продукт предназначен для физической Windows. Измеренные отличия текущей VM и образца целевой системы, а также границы переноса результатов описаны в [сверке полигона](docs/research/LAB_PRODUCTION_PARITY.md).
+| Модуль | Компонент | Версия | Автор / Проект |
+| :--- | :--- | :--- | :--- |
+| Z Open Desktop UI | `SNC-Client.exe` (Wails v2 + React 18) | `v1.0.0` | Vivaldi |
+| Z Open Core Service & WFP Shield | `snc-service.exe`, `snc-env-guard*.dll` | `v1.0.0` | Vivaldi |
+| Xray-core | `xray.exe` | `v26.11.9` | XTLS Project |
+| sing-box (extended) | `snc-singbox.exe` | `v1.13.11-extended-2.0.2` | SagerNet / shtorm-7 |
+| Wintun L3 Driver | `wintun.dll` | `v0.14.1` | WireGuard LLC (Jason A. Donenfeld) |
+| MinHook | встроен в `snc-env-guard.dll` | `v1.3.3` | Tsuda Kageyu |
+| DPI-Direct (докачиваемый) | `winws.exe` + `WinDivert64.sys` | динамическая (из релиза Flowseal) | Flowseal (`zapret-discord-youtube`), bol-van (`zapret`), basil00 (`WinDivert`) |
+
+---
+
+## Сборка из исходников (Windows 11 x64)
+
+1. Фронтенд:
+   ```powershell
+   cd src\client\frontend
+   npm install
+   npm run build
+   ```
+2. Модульные тесты и статический анализ:
+   ```powershell
+   foreach ($d in 'src\core','src\ipc','src\drivers\wfp','src\transports\xray','src\service','src\client','src\installer') {
+       Push-Location $d; go vet ./...; go test ./...; Pop-Location
+   }
+   ```
+3. Архитектура, модель угроз, решения и отчёты VM-верификации находятся в [`docs/`](docs/) и [`AGENTS.md`](AGENTS.md). Локальные артефакты сборки и отчёты исключены через [`.gitignore`](.gitignore).

@@ -84,6 +84,8 @@ type DashboardState struct {
 	DirectApps           []string                  `json:"direct_apps"`
 	DomainRouting        *core.DomainRoutingConfig `json:"domain_routing"`
 	Zapret               ZapretClientState         `json:"zapret"`
+	AppVersion           string                    `json:"app_version"`
+	AppUpdate            AppUpdateInfo             `json:"app_update"`
 	Servers              []ServerProfile           `json:"servers"`
 	Subscriptions        []SubscriptionItem        `json:"subscriptions"`
 	LastError            string                    `json:"last_error,omitempty"`
@@ -122,6 +124,10 @@ type NexusApp struct {
 	zapretDetectedApps  map[string]string
 	zapretAppsInit      bool
 
+	appUpdMu      sync.Mutex
+	appUpdate     AppUpdateInfo
+	appReleaseAPI string
+
 	logMu    sync.Mutex
 	logs     []string
 	sensIPs  []string
@@ -140,24 +146,28 @@ func NewNexusApp(dataDir string) (*NexusApp, error) {
 		return nil, err
 	}
 	app.vault = v
-	app.addLog("SNC Nexus инициализирован (рабочая среда: " + dataDir + ")")
+	app.addLog("Z Open v" + AppVersion + " инициализирован (рабочая среда: " + dataDir + ")")
 	return app, nil
 }
 
 func (a *NexusApp) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.tray = InitWindowTray("SNC Nexus", func() {
+	a.tray = InitWindowTray("Z Open", func() {
 		if a.ctx != nil {
 			wailsrt.WindowUnminimise(a.ctx)
 			wailsrt.WindowShow(a.ctx)
 		}
 	})
-	// Non-blocking background update check for downloadable Flowseal/zapret on app startup.
+	// Non-blocking background update checks for Zapret (Flowseal) and Z Open on startup.
 	go func() {
 		time.Sleep(2500 * time.Millisecond)
 		if _, installed := a.readZapretMeta(); installed {
 			_, _ = a.CheckZapretUpdate()
 		}
+	}()
+	go func() {
+		time.Sleep(3000 * time.Millisecond)
+		_, _ = a.CheckAppUpdate()
 	}()
 }
 
@@ -282,6 +292,8 @@ func (a *NexusApp) GetDashboardState() DashboardState {
 		DirectApps:           snap.DirectApps,
 		DomainRouting:        snap.DomainRouting,
 		Zapret:               a.buildZapretClientState(snap, ctl),
+		AppVersion:           AppVersion,
+		AppUpdate:            a.getAppUpdateSnapshot(),
 		Servers:              snap.Servers,
 		Subscriptions:        snap.Subscriptions,
 		LastError:            a.lastErr,
@@ -1619,7 +1631,7 @@ func (a *NexusApp) ExportLogsZip() (string, error) {
 	}
 	dest, err := wailsrt.SaveFileDialog(a.ctx, wailsrt.SaveDialogOptions{
 		Title:           "Сохранить журнал диагностики (без секретов)",
-		DefaultFilename: fmt.Sprintf("SNC-Nexus-Logs-%s.zip", time.Now().Format("20060102-150405")),
+		DefaultFilename: fmt.Sprintf("Z-Open-Logs-%s.zip", time.Now().Format("20060102-150405")),
 		Filters:         []wailsrt.FileFilter{{DisplayName: "ZIP Archives (*.zip)", Pattern: "*.zip"}},
 	})
 	if err != nil || dest == "" {

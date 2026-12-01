@@ -21,13 +21,13 @@ import (
 )
 
 const (
-	defaultInstallDir   = `C:\Program Files\SNC Nexus`
+	defaultInstallDir   = `C:\Program Files\Z Open`
 	defaultDataDir      = `C:\ProgramData\SNC-Client`
 	uninstallRegSubKey  = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SNCNexus`
-	startMenuFolderName = `SNC Nexus`
+	startMenuFolderName = `Z Open`
 	clientExeName       = `SNC-Client.exe`
 	serviceExeName      = `snc-service.exe`
-	uninstallerExeName  = `Uninstall-SNC-Nexus.exe`
+	uninstallerExeName  = `Uninstall-Z-Open.exe`
 )
 
 type InstallOptions struct {
@@ -48,7 +48,7 @@ func validateInstallDir(raw string) (string, error) {
 	}
 	clean := filepath.Clean(t)
 	if len(clean) < 4 || clean[1] != ':' || (clean[2] != '\\' && clean[2] != '/') {
-		return "", fmt.Errorf("укажите полный путь вида C:\\Program Files\\SNC Nexus (получено %q)", raw)
+		return "", fmt.Errorf("укажите полный путь вида C:\\Program Files\\Z Open (получено %q)", raw)
 	}
 	lower := strings.ToLower(clean)
 	winDir := strings.ToLower(filepath.Clean(os.Getenv("WINDIR")))
@@ -127,7 +127,7 @@ func Install(zipBytes []byte, opts InstallOptions, report func(step string, pct 
 	report("Остановка предыдущих служб и барьеров SNC (при обновлении)...", 10)
 	stopExistingServiceAndWorkers(destDir)
 
-	report("Распаковка файлов SNC Nexus и транспортных движков...", 35)
+	report("Распаковка файлов Z Open и транспортных движков...", 35)
 	if _, err := extractZipPayload(zipBytes, destDir); err != nil {
 		return err
 	}
@@ -198,7 +198,7 @@ func Uninstall(opts UninstallOptions, report func(step string, pct int)) error {
 	if _, err := validateInstallDir(destDir); err == nil {
 		scheduleDirRemoval(destDir)
 	}
-	report("SNC Nexus полностью удалён. Сетевой стек Windows в штатном режиме.", 100)
+	report("Z Open полностью удалён. Сетевой стек Windows в штатном режиме.", 100)
 	return nil
 }
 
@@ -226,9 +226,9 @@ func writeUninstallRegistry(installDir, uninstallerPath string) error {
 	}
 	defer k.Close()
 	clientIcon := filepath.Join(installDir, clientExeName)
-	_ = k.SetStringValue("DisplayName", "SNC Nexus — Изолированный VPN-клиент")
+	_ = k.SetStringValue("DisplayName", "Z Open — Изолированный VPN и DPI-Direct")
 	_ = k.SetStringValue("DisplayVersion", "1.0.0")
-	_ = k.SetStringValue("Publisher", "SNC Project")
+	_ = k.SetStringValue("Publisher", "Vivaldi")
 	_ = k.SetStringValue("InstallLocation", installDir)
 	_ = k.SetStringValue("DisplayIcon", clientIcon)
 	_ = k.SetStringValue("UninstallString", fmt.Sprintf(`"%s" --uninstall --dir="%s"`, uninstallerPath, installDir))
@@ -245,12 +245,12 @@ func createShortcuts(installDir, uninstallerPath string, withDesktop bool) {
 $ws = New-Object -ComObject WScript.Shell
 $prog = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '%s'
 New-Item -ItemType Directory -Force -Path $prog | Out-Null
-$sc = $ws.CreateShortcut((Join-Path $prog 'SNC Nexus.lnk'))
+$sc = $ws.CreateShortcut((Join-Path $prog 'Z Open.lnk'))
 $sc.TargetPath = '%s'
 $sc.WorkingDirectory = '%s'
 $sc.IconLocation = '%s'
 $sc.Save()
-$un = $ws.CreateShortcut((Join-Path $prog 'Удалить SNC Nexus.lnk'))
+$un = $ws.CreateShortcut((Join-Path $prog 'Удалить Z Open.lnk'))
 $un.TargetPath = '%s'
 $un.Arguments = '--uninstall --dir="%s"'
 $un.WorkingDirectory = '%s'
@@ -259,7 +259,9 @@ $un.Save()
 `, startMenuFolderName, escapePS(targetExe), escapePS(installDir), escapePS(targetExe), escapePS(uninstallerPath), escapePS(installDir), escapePS(installDir), escapePS(uninstallerPath))
 	if withDesktop {
 		ps += fmt.Sprintf(`
-$dt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'SNC Nexus.lnk'
+$oldDt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'SNC Nexus.lnk'
+if (Test-Path -LiteralPath $oldDt) { Remove-Item -LiteralPath $oldDt -Force -ErrorAction SilentlyContinue }
+$dt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Z Open.lnk'
 $dsc = $ws.CreateShortcut($dt)
 $dsc.TargetPath = '%s'
 $dsc.WorkingDirectory = '%s'
@@ -276,8 +278,12 @@ func removeShortcuts() {
 	ps := fmt.Sprintf(`
 $prog = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '%s'
 if (Test-Path -LiteralPath $prog) { Remove-Item -LiteralPath $prog -Recurse -Force -ErrorAction SilentlyContinue }
-$dt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'SNC Nexus.lnk'
+$oldProg = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'SNC Nexus'
+if (Test-Path -LiteralPath $oldProg) { Remove-Item -LiteralPath $oldProg -Recurse -Force -ErrorAction SilentlyContinue }
+$dt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Z Open.lnk'
 if (Test-Path -LiteralPath $dt) { Remove-Item -LiteralPath $dt -Force -ErrorAction SilentlyContinue }
+$oldDt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'SNC Nexus.lnk'
+if (Test-Path -LiteralPath $oldDt) { Remove-Item -LiteralPath $oldDt -Force -ErrorAction SilentlyContinue }
 `, startMenuFolderName)
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}

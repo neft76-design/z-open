@@ -1,6 +1,6 @@
 {
   "$schema": "https://wails.io/schemas/config.v2.json",
-  "name": "SNC Nexus",
+  "name": "Z Open",
   "outputfilename": "SNC-Client",
   "frontend:install": "npm install",
   "frontend:build": "npm run build",
@@ -8,13 +8,13 @@
   "frontend:dev:serverUrl": "auto",
   "wailsjsdir": "./frontend/src/wailsjs",
   "author": {
-    "name": "SNC",
+    "name": "Vivaldi",
     "email": ""
   },
   "info": {
-    "productName": "SNC Nexus",
+    "productName": "Z Open",
     "productVersion": "1.0.0",
-    "companyName": "Secure Network Controller",
-    "productDescription": "Isolated Multi-Pool Fail-Closed VPN Client"
+    "companyName": "Vivaldi",
+    "productDescription": "Isolated Multi-Pool Fail-Closed VPN & DPI-Direct Client"
   }
 }

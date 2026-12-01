@@ -209,7 +209,7 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
                 Компонент Zapret (Flowseal) ещё не скачан
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Компонент докачивается отдельно с официального GitHub-релиза <span className="font-mono text-amber-300">Flowseal/zapret-discord-youtube</span> в папку <span className="font-mono text-slate-200">{z.install_dir}</span>. Основной установщик SNC Nexus остаётся чистым от драйвера WinDivert. После загрузки станут доступны ручной выбор всех стратегий Flowseal и автоподбор (быстрый / глубокий).
+                Компонент докачивается отдельно с официального GitHub-релиза <span className="font-mono text-amber-300">Flowseal/zapret-discord-youtube</span> в папку <span className="font-mono text-slate-200">{z.install_dir}</span>. Основной установщик Z Open остаётся чистым от драйвера WinDivert. После загрузки станут доступны ручной выбор всех стратегий Flowseal и автоподбор (быстрый / глубокий).
               </p>
               {upd.latest_version && (
                 <div className="text-[11px] font-mono text-cyan-300">

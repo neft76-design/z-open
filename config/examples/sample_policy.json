@@ -1,0 +1,20 @@
+{
+  "tun": {
+    "name": "SNC-Pool1-TUN",
+    "address_cidr": "10.240.0.2/24",
+    "gateway_ip": "10.240.0.1",
+    "dns_servers": ["1.1.1.1", "8.8.8.8"],
+    "mtu": 1500,
+    "metric": 500
+  },
+  "pool1_apps": [
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+  ],
+  "pool1_services": [],
+  "pool2_explicit_apps": [],
+  "extra_pools": [],
+  "xray_exe_path": "C:\\Program Files\\SNC\\xray.exe",
+  "vpn_server_ips": ["203.0.113.10"],
+  "vpn_server_port": 443,
+  "block_ipv6_for_pool1": true
+}

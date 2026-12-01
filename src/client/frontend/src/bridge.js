@@ -1,0 +1,73 @@
+function callBackend(name, ...args) {
+  const api = window?.go?.main?.NexusApp
+  if (api && typeof api[name] === 'function') {
+    return api[name](...args)
+  }
+  return Promise.reject(new Error(`Backend method ${name} unavailable`))
+}
+
+export const api = {
+  getDashboardState: () => callBackend('GetDashboardState'),
+  importFromText: (raw) => callBackend('ImportFromText', raw),
+  importFromClipboard: () => callBackend('ImportFromClipboard'),
+  importFromFile: () => callBackend('ImportFromFile'),
+  addManualServer: (input) => callBackend('AddManualServer', input),
+  refreshSubscription: (subId) => callBackend('RefreshSubscription', subId),
+  deleteServer: (id) => callBackend('DeleteServer', id),
+  pingServer: (id) => callBackend('PingServer', id),
+  listApps: () => callBackend('ListApps'),
+  browseExeFile: () => callBackend('BrowseExeFile'),
+  createPool: (name, color, serverId, apps) => callBackend('CreatePool', name, color, serverId, apps || []),
+  updatePool: (poolId, name, color, serverId) => callBackend('UpdatePool', poolId, name, color, serverId),
+  deletePool: (poolId) => callBackend('DeletePool', poolId),
+  assignAppToPool: (exePath, targetPoolId) => callBackend('AssignAppToPool', exePath, targetPoolId),
+  setDomainRoutingEnabled: (enabled) => callBackend('SetDomainRoutingEnabled', enabled),
+  upsertZoneRule: (rawZone, target) => callBackend('UpsertZoneRule', rawZone, target),
+  deleteZoneRule: (pattern) => callBackend('DeleteZoneRule', pattern),
+  upsertSiteRule: (rawSite, target) => callBackend('UpsertSiteRule', rawSite, target),
+  deleteSiteRule: (pattern) => callBackend('DeleteSiteRule', pattern),
+  resetDomainRoutingDefaults: () => callBackend('ResetDomainRoutingDefaults'),
+  testDomainMatch: (rawHost) => callBackend('TestDomainMatch', rawHost),
+  upsertDomainGroup: (id, name, description, target, enabled, rawDomainsText) =>
+    callBackend('UpsertDomainGroup', id, name, description, target, enabled, rawDomainsText),
+  setDomainGroupTarget: (id, target) => callBackend('SetDomainGroupTarget', id, target),
+  setDomainGroupEnabled: (id, enabled) => callBackend('SetDomainGroupEnabled', id, enabled),
+  deleteDomainGroup: (id) => callBackend('DeleteDomainGroup', id),
+  resetBuiltInWhitelist: () => callBackend('ResetBuiltInWhitelist'),
+  importDomainGroupFromFile: (target) => callBackend('ImportDomainGroupFromFile', target),
+  previewKeyInput: (raw) => callBackend('PreviewKeyInput', raw),
+  importKeyForWizard: (raw) => callBackend('ImportKeyForWizard', raw),
+  importClipboardForWizard: () => callBackend('ImportClipboardForWizard'),
+  importFileForWizard: () => callBackend('ImportFileForWizard'),
+  addManualServerForWizard: (input) => callBackend('AddManualServerForWizard', input),
+  createPoolConfigured: (req) => callBackend('CreatePoolConfigured', req),
+  setSystemWideDefault: (enabled) => callBackend('SetSystemWideDefault', enabled),
+  setWhitelistTarget: (target) => callBackend('SetWhitelistTarget', target),
+  setWhitelistAppsEnabled: (enabled) => callBackend('SetWhitelistAppsEnabled', enabled),
+  setWhitelistAppExcluded: (idOrPath, excluded) => callBackend('SetWhitelistAppExcluded', idOrPath, excluded),
+  addCustomWhitelistApp: (exePath) => callBackend('AddCustomWhitelistApp', exePath),
+  removeCustomWhitelistApp: (exePath) => callBackend('RemoveCustomWhitelistApp', exePath),
+  rescanWhitelistApps: () => callBackend('RescanWhitelistApps'),
+  resetWhitelistAppOverrides: () => callBackend('ResetWhitelistAppOverrides'),
+  applyAndStart: () => callBackend('ApplyAndStart'),
+  togglePool: (poolId, start) => callBackend('TogglePool', poolId, start),
+  stopAll: () => callBackend('StopAll'),
+  uninstallAndClearWFP: () => callBackend('UninstallAndClearWFP'),
+  deactivateClient: () => callBackend('DeactivateClient'),
+  getSanitizedLogs: () => callBackend('GetSanitizedLogs'),
+  exportLogsZip: () => callBackend('ExportLogsZip'),
+  relaunchElevated: () => callBackend('RelaunchElevated'),
+  checkZapretUpdate: () => callBackend('CheckZapretUpdate'),
+  installOrUpdateZapret: () => callBackend('InstallOrUpdateZapret'),
+  removeZapretComponent: () => callBackend('RemoveZapretComponent'),
+  setZapretEnabled: (enabled) => callBackend('SetZapretEnabled', enabled),
+  setZapretStrategy: (strategyId, customArgs) => callBackend('SetZapretStrategy', strategyId || '', customArgs || ''),
+  setZapretOptions: (checkFreeze16KB, autoApplyBest, probeTestURLs) =>
+    callBackend('SetZapretOptions', !!checkFreeze16KB, !!autoApplyBest, probeTestURLs || []),
+  startZapretProbe: (mode, checkFreeze16KB, stopOnFirstPerfect, testURLs, strategyId, customArgs) =>
+    callBackend('StartZapretProbe', mode, !!checkFreeze16KB, !!stopOnFirstPerfect, testURLs || [], strategyId || '', customArgs || ''),
+  cancelZapretProbe: () => callBackend('CancelZapretProbe'),
+  getZapretProbeStatus: () => callBackend('GetZapretProbeStatus'),
+  setZapretPresetEnabled: (groupId, enabled) => callBackend('SetZapretPresetEnabled', groupId, !!enabled),
+  resetZapretPreset: (groupId) => callBackend('ResetZapretPreset', groupId),
+}

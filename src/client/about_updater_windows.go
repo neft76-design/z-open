@@ -19,6 +19,8 @@ import (
 
 	wailsrt "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
+
+	"github.com/vital/snc/core"
 )
 
 const (
@@ -103,7 +105,11 @@ func (a *NexusApp) GetAboutInfo() AboutInfo {
 	zMeta, zInstalled := a.readZapretMeta()
 	zVer := "Не установлен (докачивается)"
 	zStatus := "not_installed"
+	zComp := "winws2.exe / winws.exe + WinDivert64.sys"
 	if zInstalled {
+		if exePath, _, ok := core.ResolveWinwsBinary(a.zapretDir()); ok {
+			zComp = filepath.Base(exePath) + " + WinDivert64.sys"
+		}
 		if strings.TrimSpace(zMeta.Version) != "" {
 			v := strings.TrimSpace(zMeta.Version)
 			if !strings.HasPrefix(strings.ToLower(v), "v") {
@@ -179,7 +185,7 @@ func (a *NexusApp) GetAboutInfo() AboutInfo {
 		},
 		{
 			Name:        "DPI-Direct (Zapret / Flowseal)",
-			Component:   "winws.exe + WinDivert64.sys",
+			Component:   zComp,
 			Version:     zVer,
 			Author:      "Flowseal (zapret-discord-youtube), bol-van (zapret), basil00 (WinDivert)",
 			License:     "MIT / LGPL-3.0",

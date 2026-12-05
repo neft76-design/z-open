@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Shield, ShieldAlert, ShieldCheck, Layers, Server, AppWindow, Terminal,
-  Plus, Play, Pause, Square, Trash2, ClipboardPaste, FileUp, RefreshCw,
+  Plus, Play, Pause, Trash2, ClipboardPaste, FileUp, RefreshCw,
   Activity, FolderOpen, Search, Zap, Download, Lock, AlertTriangle,
-  Settings, PowerOff, CheckCircle2, Globe, Route, RotateCcw, ListFilter, Edit3, Info
+  Settings, PowerOff, CheckCircle2, Globe, Route, RotateCcw, ListFilter, Edit3, Info,
+  KeyRound, Sliders, ArrowDownRight
 } from 'lucide-react'
 import { api } from './bridge'
 import Sparkline from './components/Sparkline'
@@ -11,6 +12,10 @@ import ManualServerModal from './components/ManualServerModal'
 import CreatePoolModal from './components/CreatePoolModal'
 import ZapretPanel from './components/ZapretPanel'
 import AboutPanel from './components/AboutPanel'
+import SidebarShieldControl from './components/SidebarShieldControl'
+import AutoHomePanel from './components/AutoHomePanel'
+import NetworkMonitorPanel from './components/NetworkMonitorPanel'
+import { KillSwitchHeaderPill, KillSwitchAlertBanner } from './components/KillSwitchHeaderBar'
 
 const COLOR_STYLES = {
   cyan: {
@@ -57,9 +62,11 @@ function basename(p) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState('pools')
+  const [tab, setTab] = useState('auto')
   const [state, setState] = useState(null)
+  const modeInitRef = useRef(false)
   const [apps, setApps] = useState({ running: [], installed: [] })
+  const [appsLoading, setAppsLoading] = useState(false)
   const [appSubTab, setAppSubTab] = useState('installed')
   const [appQuery, setAppQuery] = useState('')
   const [srvQuery, setSrvQuery] = useState('')
@@ -83,6 +90,34 @@ export default function App() {
 
   const prevTrafficRef = useRef({})
   const [historyMap, setHistoryMap] = useState({})
+  const [rateMap, setRateMap] = useState({})
+  const [demoKS, setDemoKS] = useState(false)
+  const demoTimerRef = useRef(null)
+
+  const triggerDemoKS = () => {
+    if (demoTimerRef.current) {
+      clearTimeout(demoTimerRef.current)
+      demoTimerRef.current = null
+    }
+    setDemoKS((cur) => {
+      const next = !cur
+      if (next) {
+        demoTimerRef.current = setTimeout(() => {
+          setDemoKS(false)
+          demoTimerRef.current = null
+        }, 6000)
+      }
+      return next
+    })
+  }
+
+  const dismissDemoKS = () => {
+    if (demoTimerRef.current) {
+      clearTimeout(demoTimerRef.current)
+      demoTimerRef.current = null
+    }
+    setDemoKS(false)
+  }
 
   const notify = (msg, kind = 'info') => {
     setToast({ msg, kind, id: Date.now() })
@@ -93,6 +128,13 @@ export default function App() {
     try {
       const s = await api.getDashboardState()
       setState(s)
+      if (!modeInitRef.current && s?.ui_mode) {
+        modeInitRef.current = true
+        if (s.ui_mode === 'expert') {
+          setTab((cur) => (cur === 'auto' ? 'pools' : cur))
+        }
+      }
+      const nextRates = {}
       setHistoryMap((prev) => {
         const next = { ...prev }
         for (const pool of s.pools || []) {
@@ -100,29 +142,58 @@ export default function App() {
           const old = prevTrafficRef.current[pool.id] ?? total
           const deltaKB = Math.max(0, Math.round((total - old) / 1024))
           prevTrafficRef.current[pool.id] = total
+          nextRates[pool.id] = Math.round(deltaKB / 2)
           const arr = next[pool.id] ? [...next[pool.id], deltaKB] : [0, 0, 0, deltaKB]
           next[pool.id] = arr.slice(-18)
         }
         return next
       })
+      setRateMap(nextRates)
     } catch (e) {
       // ignore offline preview
     }
   }
 
-  const refreshApps = async () => {
+  const refreshApps = async (alsoRescanWhitelist = false) => {
+    setAppsLoading(true)
     try {
       const a = await api.listApps()
       setApps(a || { running: [], installed: [] })
-    } catch {}
+      if (alsoRescanWhitelist) {
+        await api.rescanWhitelistApps().catch(() => {})
+        await refreshState()
+      }
+    } catch {
+    } finally {
+      setAppsLoading(false)
+    }
   }
 
   useEffect(() => {
     refreshState()
     refreshApps()
     const timer = setInterval(refreshState, 2000)
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      if (demoTimerRef.current) clearTimeout(demoTimerRef.current)
+    }
   }, [])
+
+  useEffect(() => {
+    if (tab === 'apps' || showCreatePool) {
+      refreshApps(true)
+    }
+  }, [tab, appSubTab, showCreatePool])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (tab === 'apps' || showCreatePool) {
+        refreshApps(true)
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [tab, showCreatePool])
 
   useEffect(() => {
     if (tab === 'logs') {
@@ -192,19 +263,79 @@ export default function App() {
   }, [state?.servers, srvQuery, protoFilter])
 
   const wfp = state?.wfp || {}
-  const shieldActive = (wfp.boottime_filters || 0) > 0 || (wfp.persistent_filters || 0) > 0
+  const uiMode = state?.ui_mode || 'auto'
+  const isAuto = uiMode === 'auto'
+  const vpnEnabled = state?.vpn_enabled ?? true
+  const shieldActive = !!state?.service_running || (wfp.boottime_filters || 0) > 0 || (wfp.persistent_filters || 0) > 0
   const hasPools = (state?.pools || []).length > 0
   const sysWide = state?.system_wide_default ?? true
   const wlTarget = (state?.whitelist_target || 'direct').toLowerCase()
+
+  const handleSwitchMode = (nextMode) => {
+    if (nextMode === uiMode) return
+    runAction('Переключение режима...', () => api.setUIMode(nextMode)).then(() => {
+      if (nextMode === 'auto') {
+        if (!['auto', 'monitor', 'zapret', 'about'].includes(tab)) setTab('auto')
+        notify('Включён режим «Авто» (настройки сохранены под капотом)')
+      } else {
+        if (tab === 'auto') setTab('pools')
+        notify('Включён «Экспертный» режим')
+      }
+    })
+  }
+
+  const handleActivateShield = () => {
+    runAction('Активация защиты...', () => api.applyAndStart()).then((res) => {
+      if (!res) return
+      if (res.dpi_direct_only_active) {
+        notify('Защита активна: запущен автономный DPI-Direct (без VPN)')
+      } else if (res.zapret?.running) {
+        notify('Защита активна: VPN-пулы + DPI-Direct запущены')
+      } else {
+        notify('Защита активна: политика WFP применена, VPN-пулы запущены')
+      }
+    })
+  }
+
+  const handleDeactivateShield = () => {
+    runAction('Отключение защиты...', () => api.deactivateClient()).then((res) => {
+      if (res) notify('Защита отключена: служба остановлена, штатная сеть Windows активна')
+    })
+  }
+
+  const activeMonitorBadge = state?.kill_switch?.triggered || demoKS
+    ? 'KS!'
+    : state?.service_running
+      ? 'LIVE'
+      : undefined
+
+  const navItems = isAuto
+    ? [
+        { id: 'auto', label: 'Подключение', icon: KeyRound, count: vpnEnabled ? (state?.servers?.length || undefined) : 'OFF' },
+        { id: 'monitor', label: 'Сетевой монитор', icon: Activity, count: activeMonitorBadge },
+        { id: 'zapret', label: 'DPI-Direct', icon: Zap, count: state?.zapret?.update?.update_available ? 'UPD' : state?.zapret?.enabled ? 'ON' : undefined },
+        { id: 'about', label: 'О программе', icon: Info, count: state?.app_update?.update_available ? 'UPD' : undefined },
+      ]
+    : [
+        { id: 'pools', label: 'Пулы и щит', icon: Layers, count: vpnEnabled ? state?.pools?.length : 'OFF' },
+        { id: 'monitor', label: 'Сетевой монитор', icon: Activity, count: activeMonitorBadge },
+        { id: 'zapret', label: 'DPI-Direct (Zapret)', icon: Zap, count: state?.zapret?.update?.update_available ? 'UPD' : state?.zapret?.enabled ? 'ON' : (state?.zapret?.domains?.length || 0) },
+        { id: 'servers', label: 'Серверы и протоколы', icon: Server, count: state?.servers?.length },
+        { id: 'apps', label: 'Приложения в пулах', icon: AppWindow, count: assignedRows.length },
+        { id: 'domains', label: 'Домены и сайты', icon: Globe, count: (state?.domain_routing?.groups?.length || 0) + (state?.domain_routing?.zone_rules?.length || 0) + (state?.domain_routing?.site_rules?.length || 0) },
+        { id: 'logs', label: 'Диагностика и логи', icon: Terminal },
+        { id: 'settings', label: 'Настройки', icon: Settings },
+        { id: 'about', label: 'О программе', icon: Info, count: state?.app_update?.update_available ? 'UPD' : undefined },
+      ]
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden text-slate-100">
       {/* Top holographic header */}
       <header className="h-16 shrink-0 px-5 flex items-center justify-between border-b border-slate-800/80 glass-panel">
         <div className="flex items-center gap-3.5">
-          <div className={`w-10 h-10 rounded-xl flex items-center justify-center border overflow-hidden ${
+          <div className={`w-10 h-10 rounded-xl flex items-center justify-center border overflow-hidden transition ${
             shieldActive
-              ? 'border-cyan-400/60 shadow-lg shadow-cyan-500/25'
+              ? 'border-emerald-400/65 shadow-lg shadow-emerald-500/25'
               : 'border-slate-700/80 opacity-85'
           }`}>
             <img src="/favicon.png" alt="Z Open" className="w-full h-full object-cover" />
@@ -217,22 +348,48 @@ export default function App() {
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 border border-slate-700 text-slate-300">
                 v{state?.app_version || '1.0.0'}
               </span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-cyan-300">
-                {sysWide ? 'ГЛОБАЛЬНЫЙ VPN · ПРИ СТАРТЕ ОС' : 'ТОЧЕЧНЫЙ РЕЖИМ · ПО ПРИЛОЖЕНИЯМ'}
+              <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${
+                state?.service_running
+                  ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
+                  : 'bg-slate-900/90 border-slate-700 text-slate-400'
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${state?.service_running ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
+                {state?.service_running
+                  ? state?.dpi_direct_only_active
+                    ? 'ЗАЩИТА АКТИВНА · DPI-DIRECT'
+                    : 'ЗАЩИТА АКТИВНА'
+                  : 'ЗАЩИТА ВЫКЛЮЧЕНА'}
               </span>
+              {!isAuto && (
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-cyan-300">
+                  {sysWide ? 'ГЛОБАЛЬНЫЙ VPN · ПРИ СТАРТЕ ОС' : 'ТОЧЕЧНЫЙ РЕЖИМ · ПО ПРИЛОЖЕНИЯМ'}
+                </span>
+              )}
             </div>
-            <div className="text-xs text-slate-400 flex items-center gap-3 font-mono">
-              <span>BOOTTIME={wfp.boottime_filters || 0}</span>
-              <span>PERSISTENT={wfp.persistent_filters || 0}</span>
-              <span>TUNNEL={wfp.tunnel_filters || 0}</span>
-              <span className={!hasPools ? 'text-slate-400' : state?.service_running ? 'text-emerald-400' : 'text-amber-300'}>
-                {!hasPools ? 'ДЕАКТИВИРОВАНО · НЕТ ПУЛОВ' : `SVC=${state?.service_running ? 'RUNNING' : state?.service_exists ? 'STOPPED' : 'NOT_INSTALLED'}`}
-              </span>
-            </div>
+            {!isAuto ? (
+              <div className="text-xs text-slate-400 flex items-center gap-3 font-mono">
+                <span>BOOTTIME={wfp.boottime_filters || 0}</span>
+                <span>PERSISTENT={wfp.persistent_filters || 0}</span>
+                <span>TUNNEL={wfp.tunnel_filters || 0}</span>
+                <span className={!hasPools && !state?.dpi_direct_only_active ? 'text-slate-400' : state?.service_running ? 'text-emerald-400' : 'text-amber-300'}>
+                  {!hasPools && !state?.dpi_direct_only_active ? 'ДЕАКТИВИРОВАНО · НЕТ ПУЛОВ' : `SVC=${state?.service_running ? 'RUNNING' : state?.service_exists ? 'STOPPED' : 'NOT_INSTALLED'}`}
+                </span>
+              </div>
+            ) : (
+              <div className="text-xs text-slate-400">
+                Режим «Авто» · управление защитой и переключением режимов
+              </div>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-2.5">
+          <KillSwitchHeaderPill
+            killSwitch={state?.kill_switch}
+            demoTriggered={demoKS}
+            onClick={() => setTab('monitor')}
+          />
+
           {state && !state.elevated && (
             <button
               onClick={() => api.relaunchElevated().catch((e) => notify(e.message, 'error'))}
@@ -241,26 +398,57 @@ export default function App() {
               <AlertTriangle className="w-3.5 h-3.5" /> Права администратора
             </button>
           )}
-          <button
-            disabled={!!busyAction || !hasPools}
-            title={!hasPools ? 'Сначала создайте хотя бы один VPN-пул' : ''}
-            onClick={() => runAction('Применение политики...', () => api.applyAndStart()).then(() => notify('Политика WFP применена, пулы запущены'))}
-            className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-semibold text-xs flex items-center gap-2 shadow-lg shadow-cyan-500/20 disabled:opacity-45"
-          >
-            <Zap className="w-4 h-4" />
-            {busyAction || (!hasPools ? 'Сначала создайте пул' : state?.service_running ? 'Переприменить и перезапустить' : 'Запустить щит и пулы')}
-          </button>
-          {state?.service_running && (
+
+          {/* Auto / Expert Segmented Switch */}
+          <div className="p-1 rounded-xl bg-slate-950/85 border border-slate-800 flex items-center gap-1">
             <button
+              type="button"
               disabled={!!busyAction}
-              onClick={() => runAction('Остановка...', () => api.stopAll()).then(() => notify('Служба остановлена (WFP fail-closed активен)'))}
-              className="px-3.5 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-xs font-medium flex items-center gap-1.5"
+              onClick={() => handleSwitchMode('auto')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                isAuto
+                  ? 'bg-gradient-to-r from-cyan-500/25 to-blue-500/20 border border-cyan-400/45 text-cyan-100 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
             >
-              <Square className="w-3.5 h-3.5 text-rose-400" /> Стоп
+              <Zap className="w-3.5 h-3.5" /> Авто
             </button>
-          )}
+            <button
+              type="button"
+              disabled={!!busyAction}
+              onClick={() => handleSwitchMode('expert')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+                !isAuto
+                  ? 'bg-gradient-to-r from-violet-500/25 to-cyan-500/20 border border-violet-400/45 text-violet-100 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <Sliders className="w-3.5 h-3.5" /> Экспертный
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => api.hideToTray().catch((e) => notify(e?.message || String(e), 'error'))}
+            title="Свернуть в системный трей"
+            aria-label="Свернуть в системный трей"
+            className="w-9 h-9 rounded-full bg-slate-900/90 hover:bg-cyan-500/20 border border-slate-700/85 hover:border-cyan-400/60 text-slate-300 hover:text-cyan-200 flex items-center justify-center transition-all duration-200 shadow-sm hover:shadow-[0_0_16px_rgba(34,211,238,0.28)] active:scale-95 shrink-0"
+          >
+            <ArrowDownRight className="w-4 h-4" />
+          </button>
         </div>
       </header>
+
+      {/* Top WFP Kill-Switch Triggered Banner */}
+      <KillSwitchAlertBanner
+        state={state}
+        demoTriggered={demoKS}
+        onDismissDemo={dismissDemoKS}
+        onRecover={handleActivateShield}
+        onDeactivate={handleDeactivateShield}
+        busyAction={busyAction}
+        onOpenMonitor={() => setTab('monitor')}
+      />
 
       {/* Z Open App Update Offer Banner on Startup */}
       {state?.app_update?.update_available && tab !== 'about' && (
@@ -313,14 +501,14 @@ export default function App() {
       )}
 
       {/* Pending banner */}
-      {state?.pending_apply && hasPools && (
+      {state?.pending_apply && state?.service_running && (
         <div className="px-5 py-2 bg-cyan-950/60 border-b border-cyan-500/30 flex items-center justify-between text-xs text-cyan-200">
           <div className="flex items-center gap-2">
             <Lock className="w-3.5 h-3.5 text-cyan-400" />
-            Есть несохранённые в ядре WFP изменения (состав пулов, ключи или приложения). Нажмите «Применить», чтобы обновить барьеры.
+            Есть несохранённые в службе изменения (состав пулов, ключи или режимы). Нажмите «Применить», чтобы обновить конфигурацию.
           </div>
           <button
-            onClick={() => runAction('Применение...', () => api.applyAndStart())}
+            onClick={handleActivateShield}
             className="px-3 py-1 rounded-lg bg-cyan-400 text-slate-950 font-semibold hover:bg-cyan-300"
           >
             Применить сейчас
@@ -331,60 +519,99 @@ export default function App() {
       {/* Main layout */}
       <div className="flex-1 flex min-h-0">
         {/* Cyber sidebar */}
-        <aside className="w-60 shrink-0 border-r border-slate-800/80 glass-panel p-3.5 flex flex-col justify-between">
-          <nav className="space-y-1.5">
-            {[
-              { id: 'pools', label: 'Пулы и щит', icon: Layers, count: state?.pools?.length },
-              { id: 'zapret', label: 'DPI-Direct (Zapret)', icon: Zap, count: state?.zapret?.update?.update_available ? 'UPD' : state?.zapret?.enabled ? 'ON' : (state?.zapret?.domains?.length || 0) },
-              { id: 'servers', label: 'Серверы и протоколы', icon: Server, count: state?.servers?.length },
-              { id: 'apps', label: 'Приложения в пулах', icon: AppWindow, count: assignedRows.length },
-              { id: 'domains', label: 'Домены и сайты', icon: Globe, count: (state?.domain_routing?.groups?.length || 0) + (state?.domain_routing?.zone_rules?.length || 0) + (state?.domain_routing?.site_rules?.length || 0) },
-              { id: 'logs', label: 'Диагностика и логи', icon: Terminal },
-              { id: 'settings', label: 'Настройки', icon: Settings },
-              { id: 'about', label: 'О программе', icon: Info, count: state?.app_update?.update_available ? 'UPD' : undefined },
-            ].map((item) => {
-              const Icon = item.icon
-              const active = tab === item.id
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setTab(item.id)}
-                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm transition ${
-                    active
-                      ? 'bg-gradient-to-r from-cyan-500/20 to-violet-500/10 border border-cyan-400/40 text-white shadow-md shadow-cyan-500/10'
-                      : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50 border border-transparent'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className={`w-4 h-4 ${active ? 'text-cyan-300' : ''}`} />
-                    {item.label}
-                  </span>
-                  {item.count !== undefined && (
-                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 text-slate-300">
-                      {item.count}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
-          </nav>
+        <aside className="w-64 shrink-0 border-r border-slate-800/80 glass-panel p-3.5 flex flex-col justify-between">
+          <div>
+            <SidebarShieldControl
+              state={state}
+              busyAction={busyAction}
+              onActivate={handleActivateShield}
+              onDeactivate={handleDeactivateShield}
+              onReapply={handleActivateShield}
+            />
 
-          <div className="glass-card rounded-xl p-3 space-y-2 text-[11px] text-slate-400">
-            <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-              <Activity className="w-3.5 h-3.5 text-cyan-400" /> Движки изоляции
-            </div>
-            <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
-              <span className={state?.engines?.xray_present ? 'text-emerald-400' : 'text-rose-400'}>xray.exe</span>
-              <span className={state?.engines?.singbox_present ? 'text-emerald-400' : 'text-amber-300'}>snc-singbox</span>
-              <span className={state?.engines?.wintun_present ? 'text-emerald-400' : 'text-rose-400'}>wintun.dll</span>
-              <span className={state?.engines?.env_guard_present ? 'text-emerald-400' : 'text-rose-400'}>env-guard</span>
-              <span className={state?.engines?.zapret_present ? 'text-amber-300' : 'text-slate-500'}>zapret/winws</span>
-            </div>
+            <nav className="space-y-1.5">
+              {navItems.map((item) => {
+                const Icon = item.icon
+                const active = tab === item.id
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => setTab(item.id)}
+                    className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm transition ${
+                      active
+                        ? 'bg-gradient-to-r from-cyan-500/20 to-violet-500/10 border border-cyan-400/40 text-white shadow-md shadow-cyan-500/10'
+                        : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/50 border border-transparent'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className={`w-4 h-4 ${active ? 'text-cyan-300' : ''}`} />
+                      {item.label}
+                    </span>
+                    {item.count !== undefined && (
+                      <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 text-slate-300">
+                        {item.count}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </nav>
           </div>
+
+          {!isAuto && (
+            <div className="glass-card rounded-xl p-3 space-y-2 text-[11px] text-slate-400">
+              <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-cyan-400" /> Движки изоляции
+              </div>
+              <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
+                <span className={state?.engines?.xray_present ? 'text-emerald-400' : 'text-rose-400'}>xray.exe</span>
+                <span className={state?.engines?.singbox_present ? 'text-emerald-400' : 'text-amber-300'}>snc-singbox</span>
+                <span className={state?.engines?.wintun_present ? 'text-emerald-400' : 'text-rose-400'}>wintun.dll</span>
+                <span className={state?.engines?.env_guard_present ? 'text-emerald-400' : 'text-rose-400'}>env-guard</span>
+                <span className={state?.engines?.zapret_present ? 'text-amber-300' : 'text-slate-500'}>zapret/winws</span>
+              </div>
+            </div>
+          )}
         </aside>
 
         {/* View Content */}
         <main className="flex-1 overflow-y-auto p-6 space-y-5">
+          {(state?.stale_shield_apps || []).length > 0 && (
+            <div className="rounded-xl border border-amber-400/50 bg-amber-500/15 px-4 py-3 flex items-start gap-3 text-xs text-amber-100">
+              <AlertTriangle className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-semibold text-amber-200">
+                  Требуется перезапуск приложений после обновления модуля snc-env-guard
+                </div>
+                <div className="text-amber-100/90 leading-relaxed">
+                  В памяти процессов <span className="font-mono font-semibold text-white">{state.stale_shield_apps.join(', ')}</span> остаётся старая версия DLL-изоляции, из-за чего переключение пула и исключения Белого списка могут блокироваться WFP. Полностью закройте и заново откройте указанные программы один раз.
+                </div>
+              </div>
+            </div>
+          )}
+          {tab === 'auto' && (
+            <AutoHomePanel
+              state={state}
+              runAction={runAction}
+              notify={notify}
+              busyAction={busyAction}
+              setTab={setTab}
+            />
+          )}
+
+          {tab === 'monitor' && (
+            <NetworkMonitorPanel
+              state={state}
+              historyMap={historyMap}
+              rateMap={rateMap}
+              busyAction={busyAction}
+              onTogglePool={(poolId, start) => runAction('Переключение пула...', () => api.togglePool(poolId, start))}
+              onNavigate={(targetTab) => setTab(targetTab)}
+              onTriggerDemoKS={triggerDemoKS}
+              demoTriggered={demoKS}
+            />
+          )}
+
           {tab === 'zapret' && (
             <ZapretPanel
               state={state}
@@ -392,6 +619,7 @@ export default function App() {
               notify={notify}
               refreshState={refreshState}
               busyAction={busyAction}
+              uiMode={uiMode}
             />
           )}
 
@@ -415,12 +643,29 @@ export default function App() {
                       : 'Точечный режим: каждый VPN-пул изолирует выбранные приложения через собственный Wintun-адаптер и fail-closed WFP'}
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowCreatePool(true)}
-                  className="px-4 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-100 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Plus className="w-4 h-4" /> Добавить пул
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!!busyAction}
+                    onClick={() => runAction('Переключение VPN...', () => api.setVPNEnabled(!vpnEnabled)).then((res) => {
+                      if (res) notify(!vpnEnabled ? 'VPN-пулы включены' : 'VPN-пулы выключены (возможен автономный DPI-Direct)')
+                    })}
+                    className={`px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition ${
+                      vpnEnabled
+                        ? 'bg-cyan-500/20 border-cyan-400/45 text-cyan-100 hover:bg-cyan-500/30'
+                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {vpnEnabled ? 'VPN-пулы: ВКЛ' : 'VPN-пулы: ВЫКЛ'}
+                  </button>
+                  <button
+                    onClick={() => setShowCreatePool(true)}
+                    className="px-4 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-100 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Plus className="w-4 h-4" /> Добавить пул
+                  </button>
+                </div>
               </div>
 
               {!hasPools ? (
@@ -467,6 +712,11 @@ export default function App() {
                             <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${st.badge}`}>
                               {p.id.toUpperCase()} · {p.tun_name}
                             </span>
+                            {p.strict_vpn && (
+                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-emerald-500/15 border-emerald-400/45 text-emerald-200">
+                                100% VPN
+                              </span>
+                            )}
                           </div>
                           <div className="text-xs font-mono text-slate-400 mt-1">
                             {p.address_cidr} · Метрика {p.metric} {p.up ? `· PID ${p.xray_pid} · if=${p.if_index}` : ''}
@@ -602,6 +852,37 @@ export default function App() {
                             Пустить Белый список в этот пул
                           </button>
                         )}
+                      </div>
+
+                      {/* Per-pool Strict 100% VPN switch (disables DIRECT & DPI-Direct inside this pool only) */}
+                      <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <Lock className={`w-3.5 h-3.5 shrink-0 ${p.strict_vpn ? 'text-emerald-300' : 'text-slate-400'}`} />
+                            <span className="text-slate-300 font-medium">Строгий VPN-пул (без DIRECT и DPI-Direct)</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {p.strict_vpn
+                              ? '100% трафика и DNS этого пула идут только в VPN; DPI-Direct продолжает обслуживать DIRECT-браузеры'
+                              : 'Внутри пула действуют .ru → DIRECT и YouTube/Discord → DPI-Direct'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!!busyAction}
+                          onClick={() => runAction('Настройка строгости пула...', () => api.setPoolStrictVPN(p.id, !p.strict_vpn)).then(() => {
+                            notify(!p.strict_vpn
+                              ? `${p.id}: включён строгий 100% VPN (примените изменения)`
+                              : `${p.id}: возвращены правила DIRECT / DPI-Direct (примените изменения)`)
+                          })}
+                          className={`px-3 py-1 rounded-lg border text-[11px] font-mono font-semibold shrink-0 transition ${
+                            p.strict_vpn
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/30'
+                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {p.strict_vpn ? 'СТРОГИЙ: ВКЛ' : 'ОБЫЧНЫЙ'}
+                        </button>
                       </div>
                     </div>
                   )
@@ -831,10 +1112,12 @@ export default function App() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={refreshApps}
-                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs flex items-center gap-1.5"
+                    disabled={appsLoading}
+                    onClick={() => refreshApps(true)}
+                    className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs flex items-center gap-1.5 disabled:opacity-60"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" /> Обновить список
+                    <RefreshCw className={`w-3.5 h-3.5 ${appsLoading ? 'animate-spin text-cyan-300' : ''}`} />
+                    {appsLoading ? 'Сканирование...' : 'Обновить список'}
                   </button>
                   <button
                     onClick={() => api.browseExeFile().then((p) => { if (p) runAction('Назначение...', () => api.assignAppToPool(p, 'pool1')) }).catch((e) => notify(e.message, 'error'))}
@@ -881,6 +1164,15 @@ export default function App() {
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {state?.pending_apply && (
+                          <button
+                            type="button"
+                            onClick={() => runAction('Применение изменений...', () => api.applyAndStart()).then(() => notify('Изменения пресета применены к службе'))}
+                            className="px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-100 text-xs font-semibold flex items-center gap-1"
+                          >
+                            <Zap className="w-3.5 h-3.5" /> Применить
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => runAction('Переключение пресета...', () => api.setWhitelistAppsEnabled(!wlAppsOn))}
@@ -946,23 +1238,36 @@ export default function App() {
                                   item.effective_pool === 'direct'
                                     ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
                                     : item.effective_pool === 'auto'
-                                      ? 'bg-slate-800 text-slate-400 border-slate-700'
+                                      ? (sysWide && hasPools
+                                        ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
+                                        : 'bg-slate-800 text-slate-400 border-slate-700')
                                       : 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
                                 }`}>
-                                  {item.effective_pool === 'direct' ? 'DIRECT' : item.effective_pool === 'auto' ? 'Авто' : item.effective_pool}
+                                  {item.effective_pool === 'direct'
+                                    ? 'DIRECT'
+                                    : item.effective_pool === 'auto'
+                                      ? (sysWide && hasPools ? 'VPN (pool1)' : 'Авто')
+                                      : item.effective_pool}
                                 </span>
                               )}
                               <button
                                 type="button"
-                                onClick={() => runAction('Корректировка...', () => api.setWhitelistAppExcluded(toggleKey, !item.excluded))}
+                                onClick={() => runAction('Корректировка...', () => api.setWhitelistAppExcluded(toggleKey, !item.excluded)).then((res) => {
+                                  if (!res) return
+                                  if (!item.excluded) {
+                                    notify(`${item.name}: исключено из пресета -> пойдёт через ${sysWide ? 'VPN (pool1)' : 'общий режим'}. Нажмите «Применить».`)
+                                  } else {
+                                    notify(`${item.name}: возвращено в пресет Белого списка (${wlTarget === 'direct' ? 'DIRECT' : wlTarget}). Нажмите «Применить».`)
+                                  }
+                                })}
                                 className={`px-2 py-0.5 rounded-lg text-[10px] font-mono border transition ${
                                   item.excluded
                                     ? 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25'
                                     : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-violet-400'
                                 }`}
-                                title={item.excluded ? 'Вернуть приложение в пресет' : 'Точечно исключить из пресета'}
+                                title={item.excluded ? 'Вернуть приложение в пресет' : 'Исключить из пресета Белого списка (пойдёт в VPN в глобальном режиме)'}
                               >
-                                {item.excluded ? 'Искл.' : 'Вкл.'}
+                                {item.excluded ? 'Вернуть' : 'Исключить'}
                               </button>
                               {item.custom && (
                                 <button
@@ -1750,6 +2055,60 @@ export default function App() {
                         Система работает напрямую, а через VPN-туннель проходят исключительно приложения, явно добавленные в <span className="font-mono text-violet-300">pool1..pool4</span>.
                       </p>
                     </button>
+                  </div>
+
+                  {/* Global IPv6 Protection + Strict Kill-Switch */}
+                  <div className="pt-3 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="rounded-xl p-3.5 bg-slate-950/60 border border-emerald-500/30 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-emerald-200 flex items-center gap-1.5">
+                          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                          Защита от утечек IPv6 (WFP)
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          {sysWide
+                            ? 'В глобальном режиме весь внешний IPv6 заблокирован на уровне ядра Windows (BOOTTIME+PERSISTENT).'
+                            : 'В точечном режиме IPv6 блокируется для всех приложений внутри VPN-пулов.'}
+                        </div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-[10px] font-mono text-emerald-200 shrink-0">
+                        АКТИВНА
+                      </span>
+                    </div>
+
+                    <div className={`rounded-xl p-3.5 border flex items-center justify-between gap-3 transition ${
+                      state?.system_wide_strict_kill_switch
+                        ? 'bg-emerald-950/25 border-emerald-400/45'
+                        : 'bg-slate-950/60 border-slate-800'
+                    }`}>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                          <Lock className={`w-4 h-4 shrink-0 ${state?.system_wide_strict_kill_switch ? 'text-emerald-300' : 'text-slate-400'}`} />
+                          Строгий глобальный Kill-Switch (WFP)
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          {sysWide
+                            ? 'Блокирует любой не-LAN IPv4 мимо туннеля при старте ОС и падении VPN (Белый список РФ и DIRECT работают напрямую).'
+                            : 'Действует только в Глобальном режиме (в точечном у каждого пула уже есть встроенный fail-closed).'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!!busyAction || !sysWide}
+                        onClick={() => runAction('Настройка Kill-Switch...', () => api.setSystemWideStrictKillSwitch(!state?.system_wide_strict_kill_switch)).then(() => {
+                          notify(!state?.system_wide_strict_kill_switch
+                            ? 'Строгий глобальный Kill-Switch включён (примените изменения)'
+                            : 'Строгий глобальный Kill-Switch выключен (примените изменения)')
+                        })}
+                        className={`px-3 py-1.5 rounded-lg border text-[11px] font-mono font-semibold shrink-0 transition disabled:opacity-45 ${
+                          state?.system_wide_strict_kill_switch
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/30'
+                            : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {state?.system_wide_strict_kill_switch ? 'ВКЛ' : 'ВЫКЛ'}
+                      </button>
+                    </div>
                   </div>
                 </div>
 

@@ -5,6 +5,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,13 +23,15 @@ import (
 )
 
 const (
-	defaultInstallDir   = `C:\Program Files\Z Open`
-	defaultDataDir      = `C:\ProgramData\SNC-Client`
-	uninstallRegSubKey  = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SNCNexus`
-	startMenuFolderName = `Z Open`
-	clientExeName       = `SNC-Client.exe`
-	serviceExeName      = `snc-service.exe`
-	uninstallerExeName  = `Uninstall-Z-Open.exe`
+	defaultInstallDir      = `C:\Program Files\Z Open`
+	legacyInstallDir       = `C:\Program Files\SNC Nexus`
+	defaultDataDir         = `C:\ProgramData\SNC-Client`
+	uninstallRegSubKey     = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ZOpen`
+	legacyUninstallRegKey  = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SNCNexus`
+	startMenuFolderName    = `Z Open`
+	clientExeName          = `SNC-Client.exe`
+	serviceExeName         = `snc-service.exe`
+	uninstallerExeName     = `Uninstall-Z-Open.exe`
 )
 
 type InstallOptions struct {
@@ -71,6 +75,7 @@ func extractZipPayload(zipBytes []byte, destDir string) (int, error) {
 	if err := os.MkdirAll(cleanDest, 0755); err != nil {
 		return 0, fmt.Errorf("создание папки установки: %w", err)
 	}
+	cleanupInstallerOldFiles(cleanDest)
 
 	prefix := strings.ToLower(cleanDest) + string(os.PathSeparator)
 	count := 0
@@ -96,23 +101,70 @@ func extractZipPayload(zipBytes []byte, destDir string) (int, error) {
 		if err != nil {
 			return count, err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
-		if err != nil {
-			_ = rc.Close()
-			return count, err
-		}
-		_, copyErr := io.Copy(out, rc)
-		closeErr := out.Close()
+		data, readErr := io.ReadAll(rc)
 		_ = rc.Close()
-		if copyErr != nil {
-			return count, copyErr
+		if readErr != nil {
+			return count, readErr
 		}
-		if closeErr != nil {
-			return count, closeErr
+		if err := writeExtractedFileSafe(target, data); err != nil {
+			return count, err
 		}
 		count++
 	}
 	return count, nil
+}
+
+func cleanupInstallerOldFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.Contains(name, ".old.") || strings.Contains(name, ".tmp.") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func writeExtractedFileSafe(target string, data []byte) error {
+	if existing, err := os.ReadFile(target); err == nil {
+		sumNew := sha256.Sum256(data)
+		sumOld := sha256.Sum256(existing)
+		if hex.EncodeToString(sumNew[:]) == hex.EncodeToString(sumOld[:]) {
+			return nil
+		}
+	}
+	if err := os.WriteFile(target, data, 0755); err == nil {
+		return nil
+	} else {
+		if _, stErr := os.Stat(target); stErr != nil {
+			return err
+		}
+		stamp := time.Now().UnixNano()
+		tmpPath := fmt.Sprintf("%s.tmp.%d.%d", target, os.Getpid(), stamp)
+		if wErr := os.WriteFile(tmpPath, data, 0755); wErr != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		oldPath := fmt.Sprintf("%s.old.%d", target, stamp)
+		if rErr := os.Rename(target, oldPath); rErr != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		if rErr := os.Rename(tmpPath, target); rErr != nil {
+			_ = os.Rename(oldPath, target)
+			_ = os.Remove(tmpPath)
+			return rErr
+		}
+		if p, uErr := windows.UTF16PtrFromString(oldPath); uErr == nil {
+			_ = windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+		}
+		return nil
+	}
 }
 
 func Install(zipBytes []byte, opts InstallOptions, report func(step string, pct int)) error {
@@ -124,8 +176,9 @@ func Install(zipBytes []byte, opts InstallOptions, report func(step string, pct 
 		return err
 	}
 
-	report("Остановка предыдущих служб и барьеров SNC (при обновлении)...", 10)
+	report("Остановка предыдущих служб и барьеров Z Open (при обновлении)...", 10)
 	stopExistingServiceAndWorkers(destDir)
+	cleanupLegacySNCNexus(destDir)
 
 	report("Распаковка файлов Z Open и транспортных движков...", 35)
 	if _, err := extractZipPayload(zipBytes, destDir); err != nil {
@@ -166,11 +219,15 @@ func Uninstall(opts UninstallOptions, report func(step string, pct int)) error {
 	}
 	destDir := strings.TrimSpace(opts.InstallDir)
 	if destDir == "" {
-		if k, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallRegSubKey, registry.QUERY_VALUE); err == nil {
-			if val, _, gErr := k.GetStringValue("InstallLocation"); gErr == nil && strings.TrimSpace(val) != "" {
-				destDir = val
+		for _, subKey := range []string{uninstallRegSubKey, legacyUninstallRegKey} {
+			if k, err := registry.OpenKey(registry.LOCAL_MACHINE, subKey, registry.QUERY_VALUE|registry.WOW64_64KEY); err == nil {
+				if val, _, gErr := k.GetStringValue("InstallLocation"); gErr == nil && strings.TrimSpace(val) != "" {
+					destDir = val
+					_ = k.Close()
+					break
+				}
+				_ = k.Close()
 			}
-			_ = k.Close()
 		}
 	}
 	if destDir == "" {
@@ -188,6 +245,10 @@ func Uninstall(opts UninstallOptions, report func(step string, pct int)) error {
 	report("Удаление ярлыков и записи в списке программ...", 60)
 	removeShortcuts()
 	_ = registry.DeleteKey(registry.LOCAL_MACHINE, uninstallRegSubKey)
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, legacyUninstallRegKey)
+	if !strings.EqualFold(filepath.Clean(destDir), filepath.Clean(legacyInstallDir)) {
+		_ = os.RemoveAll(legacyInstallDir)
+	}
 
 	if opts.RemoveUserData {
 		report("Удаление сохранённых профилей и логов C:\\ProgramData\\SNC-Client...", 80)
@@ -205,6 +266,7 @@ func Uninstall(opts UninstallOptions, report func(step string, pct int)) error {
 func stopExistingServiceAndWorkers(installDir string) {
 	candidates := []string{
 		filepath.Join(installDir, serviceExeName),
+		filepath.Join(legacyInstallDir, serviceExeName),
 		filepath.Join(defaultDataDir, serviceExeName),
 	}
 	for _, svc := range candidates {
@@ -215,8 +277,35 @@ func stopExistingServiceAndWorkers(installDir string) {
 			break
 		}
 	}
-	terminateProcessesInDirs([]string{"snc-client.exe", "xray.exe", "snc-singbox.exe"}, installDir, defaultDataDir)
+	terminateProcessesInDirs([]string{"snc-client.exe", "xray.exe", "snc-singbox.exe", "winws.exe", "winws2.exe"}, installDir, legacyInstallDir, defaultDataDir)
 	time.Sleep(400 * time.Millisecond)
+}
+
+// cleanupLegacySNCNexus removes leftover SNC Nexus installation directory, shortcuts, and Uninstall key
+// when upgrading from older SNC Nexus builds to Z Open.
+func cleanupLegacySNCNexus(destDir string) {
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, legacyUninstallRegKey)
+	ps := `
+foreach ($scope in @('CommonPrograms', 'Programs')) {
+  $p = Join-Path ([Environment]::GetFolderPath($scope)) 'SNC Nexus'
+  if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+}
+foreach ($dtScope in @('CommonDesktopDirectory', 'Desktop')) {
+  foreach ($lnk in @('SNC Nexus.lnk', 'SNC-Nexus.lnk')) {
+    $d = Join-Path ([Environment]::GetFolderPath($dtScope)) $lnk
+    if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue }
+  }
+}
+`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Run()
+
+	if !strings.EqualFold(filepath.Clean(destDir), filepath.Clean(legacyInstallDir)) {
+		if _, err := os.Stat(legacyInstallDir); err == nil {
+			_ = os.RemoveAll(legacyInstallDir)
+		}
+	}
 }
 
 func writeUninstallRegistry(installDir, uninstallerPath string) error {
@@ -276,14 +365,18 @@ $dsc.Save()
 
 func removeShortcuts() {
 	ps := fmt.Sprintf(`
-$prog = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '%s'
-if (Test-Path -LiteralPath $prog) { Remove-Item -LiteralPath $prog -Recurse -Force -ErrorAction SilentlyContinue }
-$oldProg = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'SNC Nexus'
-if (Test-Path -LiteralPath $oldProg) { Remove-Item -LiteralPath $oldProg -Recurse -Force -ErrorAction SilentlyContinue }
-$dt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'Z Open.lnk'
-if (Test-Path -LiteralPath $dt) { Remove-Item -LiteralPath $dt -Force -ErrorAction SilentlyContinue }
-$oldDt = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')) 'SNC Nexus.lnk'
-if (Test-Path -LiteralPath $oldDt) { Remove-Item -LiteralPath $oldDt -Force -ErrorAction SilentlyContinue }
+foreach ($scope in @('CommonPrograms', 'Programs')) {
+  $prog = Join-Path ([Environment]::GetFolderPath($scope)) '%s'
+  if (Test-Path -LiteralPath $prog) { Remove-Item -LiteralPath $prog -Recurse -Force -ErrorAction SilentlyContinue }
+  $oldProg = Join-Path ([Environment]::GetFolderPath($scope)) 'SNC Nexus'
+  if (Test-Path -LiteralPath $oldProg) { Remove-Item -LiteralPath $oldProg -Recurse -Force -ErrorAction SilentlyContinue }
+}
+foreach ($dtScope in @('CommonDesktopDirectory', 'Desktop')) {
+  foreach ($lnk in @('Z Open.lnk', 'SNC Nexus.lnk', 'SNC-Nexus.lnk')) {
+    $dt = Join-Path ([Environment]::GetFolderPath($dtScope)) $lnk
+    if (Test-Path -LiteralPath $dt) { Remove-Item -LiteralPath $dt -Force -ErrorAction SilentlyContinue }
+  }
+}
 `, startMenuFolderName)
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}

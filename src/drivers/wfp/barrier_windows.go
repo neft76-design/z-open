@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -17,11 +19,14 @@ import (
 )
 
 const (
-	weightPool1Block uint8 = 2
-	weightXrayBlock  uint8 = 2
-	weightXrayPermit uint8 = 6
-	weightPool2Tun   uint8 = 8
-	weightPool1Tun   uint8 = 12
+	weightGlobalBlock      uint8 = 1
+	weightPool1Block       uint8 = 2
+	weightXrayBlock        uint8 = 2
+	weightGlobalSafePermit uint8 = 4
+	weightSystemWideTun    uint8 = 5
+	weightXrayPermit       uint8 = 6
+	weightPool2Tun         uint8 = 8
+	weightPool1Tun         uint8 = 12
 )
 
 // BarrierStatus summarizes active SNC-owned filters read back from BFE.
@@ -167,14 +172,43 @@ func (m *Manager) ApplyStaticBarriers(pol *core.PoolPolicy) error {
 	}
 
 	// 3. Transport binaries lock: BLOCK all outbound V4/V6 at weight 2; PERMIT outbound V4 ONLY to VPN endpoints at weight 6
-	// (plus optional loopback relay / direct domain outbound permits when domain routing is enabled).
+	// (plus optional loopback relay / direct domain outbound permits when domain routing is enabled and not all pools are strict).
 	allowLoopbackRelay := pol.HasActiveDomainRouting()
-	allowDomainDirect := pol.HasDomainDirectRules() || (pol.SystemWideDefault && len(pol.EffectiveDirectApps()) > 0)
+	allowDomainDirect := !pol.AllVpnPoolsStrict() && (pol.HasDomainDirectRules() || (pol.SystemWideDefault && len(pol.EffectiveDirectApps()) > 0))
 	if err := lockTransportExe(engine, "xray", pol.XrayExePath, seenEndpoints, allowLoopbackRelay, allowDomainDirect, &keepAlive); err != nil {
 		return err
 	}
 	if strings.TrimSpace(pol.SingBoxExePath) != "" {
 		if err := lockTransportExe(engine, "singbox", pol.SingBoxExePath, seenEndpoints, allowLoopbackRelay, allowDomainDirect, &keepAlive); err != nil {
+			return err
+		}
+	}
+
+	// 4. Loopback permit for explicit PoolApps/Services and/or Strict Global Kill-Switch so Chromium/Electron IPC and local sockets stay functional while external traffic stays fail-closed.
+	hasExplicitPoolEntries := false
+	for _, pool := range pol.AllVpnPools() {
+		if len(pool.Apps) > 0 || len(pool.Services) > 0 {
+			hasExplicitPoolEntries = true
+			break
+		}
+	}
+	if hasExplicitPoolEntries || (pol.SystemWideDefault && pol.SystemWideStrictKillSwitch) {
+		if err := applyLoopbackPermit(engine, &keepAlive); err != nil {
+			return err
+		}
+	}
+
+	// 5. System-wide IPv6 leak shield: block public IPv6 globally in BOOTTIME+PERSISTENT while keeping local/link-local V6.
+	if pol.SystemWideDefault && pol.BlockIPv6ForPool {
+		if err := applyGlobalIPv6LeakShield(engine, &keepAlive); err != nil {
+			return err
+		}
+	}
+
+	// 6. Optional strict system-wide IPv4 kill-switch: block all non-LAN outbound IPv4 unless flowing through
+	// pool1 TUN (dynamic weight 5), transport VPN endpoints (weight 6), DHCP/Loopback/LAN (weight 4), or explicit DIRECT/DPI-Direct apps (weight 4).
+	if pol.SystemWideDefault && pol.SystemWideStrictKillSwitch {
+		if err := applyGlobalStrictKillSwitch(engine, pol, &keepAlive); err != nil {
 			return err
 		}
 	}
@@ -395,6 +429,22 @@ func (m *Manager) ActivatePoolTunnelPermits(pool core.VpnPoolSpec, tunLUID uint6
 	var keepAlive []any
 	keepAlive = append(keepAlive, &luidVal)
 
+	var blobsToFree []*FWP_BYTE_BLOB
+	defer func() {
+		for _, b := range blobsToFree {
+			p := b
+			fwpmFreeMemoryPtr(unsafe.Pointer(&p))
+		}
+	}()
+
+	var tunLocalMask *FWP_V4_ADDR_AND_MASK
+	if lip, lErr := pool.Tun.LocalIP(); lErr == nil {
+		if ipU32, ok := IPv4ToHostUint32(net.ParseIP(lip)); ok {
+			tunLocalMask = &FWP_V4_ADDR_AND_MASK{Addr: ipU32, Mask: 0xFFFFFFFF}
+			keepAlive = append(keepAlive, tunLocalMask)
+		}
+	}
+
 	// Block Direct Pool and other VPN pools from accessing this TUN interface at weight 8.
 	tunOnlyCond := []FWPM_FILTER_CONDITION0{
 		{
@@ -414,13 +464,13 @@ func (m *Manager) ActivatePoolTunnelPermits(pool core.VpnPoolSpec, tunLUID uint6
 		}
 	}
 
-	// Owner pool apps: PERMIT ONLY on tunLUID at weight 12 (> weight 8 and weight 2).
+	// Owner pool apps: PERMIT ONLY on tunLUID (and companion tunLocalIP/32) at weight 12 (> weight 8 and weight 2).
 	for _, appPath := range pool.Apps {
 		appBlob, err := fwpmGetAppIdFromFileName(appPath)
 		if err != nil {
 			return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", appPath, err)
 		}
-		defer fwpmFreeMemoryPtr(unsafe.Pointer(&appBlob))
+		blobsToFree = append(blobsToFree, appBlob)
 
 		cond := []FWPM_FILTER_CONDITION0{
 			{
@@ -447,9 +497,36 @@ func (m *Manager) ActivatePoolTunnelPermits(pool core.VpnPoolSpec, tunLUID uint6
 				return err
 			}
 		}
+		if tunLocalMask != nil {
+			ipCond := []FWPM_FILTER_CONDITION0{
+				{
+					FieldKey:  FWPM_CONDITION_ALE_APP_ID,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_BYTE_BLOB_TYPE,
+						Value: uintptr(unsafe.Pointer(appBlob)),
+					},
+				},
+				{
+					FieldKey:  FWPM_CONDITION_IP_LOCAL_ADDRESS,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_V4_ADDR_MASK,
+						Value: uintptr(unsafe.Pointer(tunLocalMask)),
+					},
+				},
+			}
+			keepAlive = append(keepAlive, ipCond)
+			for idx, layer := range allV4ALELayers() {
+				key := deterministicGUID(fmt.Sprintf("p-tunip-perm|%s|%d|%d|%s", poolID, idx, tunLUID, strings.ToLower(appPath)))
+				if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, FWP_ACTION_PERMIT, weightPool1Tun, "SNC Pool Permit on Own TUN IP", ipCond); err != nil {
+					return err
+				}
+			}
+		}
 	}
 
-	// Owner pool services: PERMIT ONLY on tunLUID at weight 12.
+	// Owner pool services: PERMIT ONLY on tunLUID (and companion tunLocalIP/32) at weight 12.
 	for _, svcName := range pool.Services {
 		sdBytes, err := buildServiceMatchSD(svcName)
 		if err != nil {
@@ -482,6 +559,33 @@ func (m *Manager) ActivatePoolTunnelPermits(pool core.VpnPoolSpec, tunLUID uint6
 			key := deterministicGUID(fmt.Sprintf("psvc-tun-perm|%s|%d|%d|%s", poolID, idx, tunLUID, strings.ToLower(svcName)))
 			if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, FWP_ACTION_PERMIT, weightPool1Tun, "SNC Pool Service Permit on Own TUN Only", cond); err != nil {
 				return err
+			}
+		}
+		if tunLocalMask != nil {
+			ipCond := []FWPM_FILTER_CONDITION0{
+				{
+					FieldKey:  FWPM_CONDITION_ALE_USER_ID,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_SECURITY_DESCRIPTOR_TYPE,
+						Value: uintptr(unsafe.Pointer(blob)),
+					},
+				},
+				{
+					FieldKey:  FWPM_CONDITION_IP_LOCAL_ADDRESS,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_V4_ADDR_MASK,
+						Value: uintptr(unsafe.Pointer(tunLocalMask)),
+					},
+				},
+			}
+			keepAlive = append(keepAlive, ipCond)
+			for idx, layer := range allV4ALELayers() {
+				key := deterministicGUID(fmt.Sprintf("psvc-tunip-perm|%s|%d|%d|%s", poolID, idx, tunLUID, strings.ToLower(svcName)))
+				if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, FWP_ACTION_PERMIT, weightPool1Tun, "SNC Pool Service Permit on Own TUN IP", ipCond); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -557,6 +661,14 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 		}
 	}()
 
+	var tunLocalMask *FWP_V4_ADDR_AND_MASK
+	if lip, lErr := pol.Tun.LocalIP(); lErr == nil {
+		if ipU32, ok := IPv4ToHostUint32(net.ParseIP(lip)); ok {
+			tunLocalMask = &FWP_V4_ADDR_AND_MASK{Addr: ipU32, Mask: 0xFFFFFFFF}
+			keepAlive = append(keepAlive, tunLocalMask)
+		}
+	}
+
 	addAppOnTun := func(tagPrefix, appPath, filterName string, action uint32, weight uint8) error {
 		trimmed := strings.TrimSpace(appPath)
 		if trimmed == "" {
@@ -590,6 +702,33 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 			key := deterministicGUID(fmt.Sprintf("%s|%d|%d|%s", tagPrefix, idx, tunLUID, strings.ToLower(trimmed)))
 			if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, action, weight, filterName, cond); err != nil {
 				return err
+			}
+		}
+		if action == FWP_ACTION_PERMIT && tunLocalMask != nil {
+			ipCond := []FWPM_FILTER_CONDITION0{
+				{
+					FieldKey:  FWPM_CONDITION_ALE_APP_ID,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_BYTE_BLOB_TYPE,
+						Value: uintptr(unsafe.Pointer(appBlob)),
+					},
+				},
+				{
+					FieldKey:  FWPM_CONDITION_IP_LOCAL_ADDRESS,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_V4_ADDR_MASK,
+						Value: uintptr(unsafe.Pointer(tunLocalMask)),
+					},
+				},
+			}
+			keepAlive = append(keepAlive, ipCond)
+			for idx, layer := range allV4ALELayers() {
+				key := deterministicGUID(fmt.Sprintf("%s-ip|%d|%d|%s", tagPrefix, idx, tunLUID, strings.ToLower(trimmed)))
+				if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, action, weight, filterName+" (TUN IP)", ipCond); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -629,7 +768,76 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 				return err
 			}
 		}
+		if action == FWP_ACTION_PERMIT && tunLocalMask != nil {
+			ipCond := []FWPM_FILTER_CONDITION0{
+				{
+					FieldKey:  FWPM_CONDITION_ALE_USER_ID,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_SECURITY_DESCRIPTOR_TYPE,
+						Value: uintptr(unsafe.Pointer(blob)),
+					},
+				},
+				{
+					FieldKey:  FWPM_CONDITION_IP_LOCAL_ADDRESS,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_V4_ADDR_MASK,
+						Value: uintptr(unsafe.Pointer(tunLocalMask)),
+					},
+				},
+			}
+			keepAlive = append(keepAlive, ipCond)
+			for idx, layer := range allV4ALELayers() {
+				key := deterministicGUID(fmt.Sprintf("%s-ip|%d|%d|%s", tagPrefix, idx, tunLUID, strings.ToLower(svcName)))
+				if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, action, weight, filterName+" (TUN IP)", ipCond); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
+	}
+
+	// 0. If Strict Kill-Switch is enabled in system-wide mode, allow normal OS/app IPv4 traffic ONLY on pool1 TUN (weight 5 > weight 1 global block)
+	// using both IP_LOCAL_INTERFACE == tunLUID and companion IP_LOCAL_ADDRESS == tunLocalIP/32.
+	// Direct/ExtraPool/Transport apps remain blocked on pool1 TUN at weight 8.
+	if pol.SystemWideStrictKillSwitch {
+		tunOnlyCond := []FWPM_FILTER_CONDITION0{
+			{
+				FieldKey:  FWPM_CONDITION_IP_LOCAL_INTERFACE,
+				MatchType: FWP_MATCH_EQUAL,
+				ConditionValue: FWP_CONDITION_VALUE0{
+					Type:  FWP_UINT64,
+					Value: uintptr(unsafe.Pointer(&luidVal)),
+				},
+			},
+		}
+		keepAlive = append(keepAlive, tunOnlyCond)
+		for idx, layer := range allV4ALELayers() {
+			key := deterministicGUID(fmt.Sprintf("sw-ks-tun|%d|%d", idx, tunLUID))
+			if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, FWP_ACTION_PERMIT, weightSystemWideTun, "SNC Strict KillSwitch Permit Pool1 TUN", tunOnlyCond); err != nil {
+				return err
+			}
+		}
+		if tunLocalMask != nil {
+			tunIPCond := []FWPM_FILTER_CONDITION0{
+				{
+					FieldKey:  FWPM_CONDITION_IP_LOCAL_ADDRESS,
+					MatchType: FWP_MATCH_EQUAL,
+					ConditionValue: FWP_CONDITION_VALUE0{
+						Type:  FWP_V4_ADDR_MASK,
+						Value: uintptr(unsafe.Pointer(tunLocalMask)),
+					},
+				},
+			}
+			keepAlive = append(keepAlive, tunIPCond)
+			for idx, layer := range allV4ALELayers() {
+				key := deterministicGUID(fmt.Sprintf("sw-ks-tunip|%d|%d", idx, tunLUID))
+				if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, layer, FWP_ACTION_PERMIT, weightSystemWideTun, "SNC Strict KillSwitch Permit Pool1 TUN IP", tunIPCond); err != nil {
+					return err
+				}
+			}
+		}
 	}
 
 	// 1. Block transport binaries on pool1 TUN to guarantee zero kernel routing loops.
@@ -708,20 +916,20 @@ func (m *Manager) AddDynamicAppToPool(pol *core.PoolPolicy, targetPoolID, appPat
 		return nil
 	}
 
-	addOnPoolEngine := func(poolKey, tagPrefix, filterName string, action uint32, weight uint8) error {
+	addOnPoolEngine := func(poolKey, tagPrefix, filterName string, action uint32, weight uint8) (bool, error) {
 		eng := m.poolEngines[poolKey]
 		luid := m.poolLUIDs[poolKey]
 		if eng == 0 || luid == 0 {
-			return nil
+			return false, nil
 		}
 		appBlob, err := fwpmGetAppIdFromFileName(trimmed)
 		if err != nil {
-			return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
+			return false, fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
 		}
 		defer fwpmFreeMemoryPtr(unsafe.Pointer(&appBlob))
 
 		if err := fwpmTransactionBegin(eng, 0); err != nil {
-			return err
+			return false, err
 		}
 		committed := false
 		defer func() {
@@ -752,36 +960,56 @@ func (m *Manager) AddDynamicAppToPool(pol *core.PoolPolicy, targetPoolID, appPat
 		for idx, layer := range allV4ALELayers() {
 			key := deterministicGUID(fmt.Sprintf("%s|%s|%d|%d|%s", tagPrefix, poolKey, idx, luid, strings.ToLower(trimmed)))
 			if _, err := addFilterReturnID(eng, key, FWPM_FILTER_FLAG_NONE, layer, action, weight, filterName, cond); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if err := fwpmTransactionCommit(eng); err != nil {
-			return err
+			return false, err
 		}
 		committed = true
 		runtime.KeepAlive(cond)
 		runtime.KeepAlive(&luidVal)
-		return nil
+		return true, nil
 	}
 
+	appliedAny := false
 	if target == "direct" {
 		if pol.SystemWideDefault {
-			if err := addOnPoolEngine("pool1", "sw-dyn-dir", "SNC Dynamic Direct App Block on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun); err != nil {
+			applied, err := addOnPoolEngine("pool1", "sw-dyn-dir", "SNC Dynamic Direct App Block on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun)
+			if err != nil {
 				return err
+			}
+			if applied {
+				appliedAny = true
+				if pol.SystemWideStrictKillSwitch {
+					if err := addDynamicDirectAppPermitOnConnectV4(m.poolEngines["pool1"], trimmed); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	} else {
-		if err := addOnPoolEngine(target, "dyn-pool-perm", "SNC Dynamic Pool Permit on Own TUN", FWP_ACTION_PERMIT, weightPool1Tun); err != nil {
+		applied, err := addOnPoolEngine(target, "dyn-pool-perm", "SNC Dynamic Pool Permit on Own TUN", FWP_ACTION_PERMIT, weightPool1Tun)
+		if err != nil {
 			return err
 		}
+		if applied {
+			appliedAny = true
+		}
 		if target != "pool1" && pol.SystemWideDefault {
-			if err := addOnPoolEngine("pool1", "sw-dyn-ext", "SNC Dynamic Extra Pool Block on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun); err != nil {
+			appliedBlk, err := addOnPoolEngine("pool1", "sw-dyn-ext", "SNC Dynamic Extra Pool Block on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun)
+			if err != nil {
 				return err
+			}
+			if appliedBlk {
+				appliedAny = true
 			}
 		}
 	}
 
-	m.dynApps[dedupeKey] = true
+	if appliedAny || (target == "direct" && !pol.SystemWideDefault) {
+		m.dynApps[dedupeKey] = true
+	}
 	return nil
 }
 
@@ -1122,4 +1350,255 @@ func buildServiceMatchSD(serviceName string) ([]byte, error) {
 	out := make([]byte, length)
 	copy(out, raw)
 	return out, nil
+}
+
+func applyGlobalIPv6LeakShield(engine uintptr, keepAlive *[]any) error {
+	v6Layers := []windows.GUID{
+		FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+		FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+	}
+	for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+		for idx, layer := range v6Layers {
+			key := deterministicGUID(fmt.Sprintf("sw-v6-blk|%d|%d", flag, idx))
+			if err := addFilter(engine, key, flag, layer, FWP_ACTION_BLOCK, weightGlobalBlock, "SNC Global IPv6 Leak Block", nil); err != nil {
+				return err
+			}
+		}
+	}
+
+	safeV6CIDRs := []string{"::1/128", "fe80::/10", "fc00::/7", "ff00::/8"}
+	for _, cidr := range safeV6CIDRs {
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			continue
+		}
+		ip16 := ipNet.IP.To16()
+		ones, _ := ipNet.Mask.Size()
+		if ip16 == nil {
+			continue
+		}
+		mask := &FWP_V6_ADDR_AND_MASK{PrefixLength: uint8(ones)}
+		copy(mask.Addr[:], ip16)
+		cond := []FWPM_FILTER_CONDITION0{
+			{
+				FieldKey:  FWPM_CONDITION_IP_REMOTE_ADDRESS,
+				MatchType: FWP_MATCH_EQUAL,
+				ConditionValue: FWP_CONDITION_VALUE0{
+					Type:  FWP_V6_ADDR_MASK,
+					Value: uintptr(unsafe.Pointer(mask)),
+				},
+			},
+		}
+		*keepAlive = append(*keepAlive, mask, cond)
+		for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+			for idx, layer := range v6Layers {
+				key := deterministicGUID(fmt.Sprintf("sw-v6-safe|%d|%d|%s", flag, idx, cidr))
+				if err := addFilter(engine, key, flag, layer, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Local IPv6 Permit", cond); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func applyLoopbackPermit(engine uintptr, keepAlive *[]any) error {
+	cond := []FWPM_FILTER_CONDITION0{
+		{
+			FieldKey:  FWPM_CONDITION_FLAGS,
+			MatchType: FWP_MATCH_FLAGS_ALL_SET,
+			ConditionValue: FWP_CONDITION_VALUE0{
+				Type:  FWP_UINT32,
+				Value: uintptr(FWP_CONDITION_FLAG_IS_LOOPBACK),
+			},
+		},
+	}
+	*keepAlive = append(*keepAlive, cond)
+	for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+		for idx, layer := range allALELayers() {
+			key := deterministicGUID(fmt.Sprintf("sw-loopback-perm|%d|%d", flag, idx))
+			if err := addFilter(engine, key, flag, layer, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Loopback Traffic Permit", cond); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func applyGlobalStrictKillSwitch(engine uintptr, pol *core.PoolPolicy, keepAlive *[]any) error {
+	var blobsToFree []*FWP_BYTE_BLOB
+	defer func() {
+		for _, b := range blobsToFree {
+			p := b
+			fwpmFreeMemoryPtr(unsafe.Pointer(&p))
+		}
+	}()
+
+	for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+		key := deterministicGUID(fmt.Sprintf("sw-ks-blk|%d", flag))
+		if err := addFilter(engine, key, flag, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_BLOCK, weightGlobalBlock, "SNC Global Strict KillSwitch V4 Block", nil); err != nil {
+			return err
+		}
+	}
+
+	// Permit DHCPv4 lease discovery/renewal (UDP 68 -> 67) across physical adapters even when Kill-Switch is engaged.
+	dhcpCond := []FWPM_FILTER_CONDITION0{
+		{
+			FieldKey:  FWPM_CONDITION_IP_PROTOCOL,
+			MatchType: FWP_MATCH_EQUAL,
+			ConditionValue: FWP_CONDITION_VALUE0{
+				Type:  FWP_UINT8,
+				Value: uintptr(IPPROTO_UDP),
+			},
+		},
+		{
+			FieldKey:  FWPM_CONDITION_IP_LOCAL_PORT,
+			MatchType: FWP_MATCH_EQUAL,
+			ConditionValue: FWP_CONDITION_VALUE0{
+				Type:  FWP_UINT16,
+				Value: uintptr(uint16(68)),
+			},
+		},
+		{
+			FieldKey:  FWPM_CONDITION_IP_REMOTE_PORT,
+			MatchType: FWP_MATCH_EQUAL,
+			ConditionValue: FWP_CONDITION_VALUE0{
+				Type:  FWP_UINT16,
+				Value: uintptr(uint16(67)),
+			},
+		},
+	}
+	*keepAlive = append(*keepAlive, dhcpCond)
+	for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+		key := deterministicGUID(fmt.Sprintf("sw-ks-dhcp4|%d", flag))
+		if err := addFilter(engine, key, flag, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Global Strict KillSwitch DHCPv4 Permit", dhcpCond); err != nil {
+			return err
+		}
+	}
+
+	safeV4CIDRs := []string{
+		"127.0.0.0/8",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"255.255.255.255/32",
+		"224.0.0.0/4",
+	}
+	for _, cidr := range safeV4CIDRs {
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			continue
+		}
+		addrU32, ok := IPv4ToHostUint32(ipNet.IP)
+		if !ok {
+			continue
+		}
+		maskU32 := binary.BigEndian.Uint32(ipNet.Mask)
+		addrMask := &FWP_V4_ADDR_AND_MASK{Addr: addrU32, Mask: maskU32}
+		cond := []FWPM_FILTER_CONDITION0{
+			{
+				FieldKey:  FWPM_CONDITION_IP_REMOTE_ADDRESS,
+				MatchType: FWP_MATCH_EQUAL,
+				ConditionValue: FWP_CONDITION_VALUE0{
+					Type:  FWP_V4_ADDR_MASK,
+					Value: uintptr(unsafe.Pointer(addrMask)),
+				},
+			},
+		}
+		*keepAlive = append(*keepAlive, addrMask, cond)
+		for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+			key := deterministicGUID(fmt.Sprintf("sw-ks-safe|%d|%s", flag, cidr))
+			if err := addFilter(engine, key, flag, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Global Strict KillSwitch LAN/Loopback Permit", cond); err != nil {
+				return err
+			}
+		}
+	}
+
+	permitDirectApp := func(tagPrefix, appPath string) error {
+		trimmed := strings.TrimSpace(appPath)
+		if trimmed == "" {
+			return nil
+		}
+		appBlob, err := fwpmGetAppIdFromFileName(trimmed)
+		if err != nil {
+			return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
+		}
+		blobsToFree = append(blobsToFree, appBlob)
+		cond := []FWPM_FILTER_CONDITION0{
+			{
+				FieldKey:  FWPM_CONDITION_ALE_APP_ID,
+				MatchType: FWP_MATCH_EQUAL,
+				ConditionValue: FWP_CONDITION_VALUE0{
+					Type:  FWP_BYTE_BLOB_TYPE,
+					Value: uintptr(unsafe.Pointer(appBlob)),
+				},
+			},
+		}
+		*keepAlive = append(*keepAlive, cond)
+		for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+			key := deterministicGUID(fmt.Sprintf("%s|%d|%s", tagPrefix, flag, strings.ToLower(trimmed)))
+			if err := addFilter(engine, key, flag, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Direct App KillSwitch Bypass", cond); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for _, appPath := range pol.EffectiveDirectApps() {
+		if err := permitDirectApp("sw-ks-dir", appPath); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(pol.XrayExePath) != "" {
+		svcExe := filepath.Join(filepath.Dir(pol.XrayExePath), "snc-service.exe")
+		if _, err := os.Stat(svcExe); err == nil {
+			if err := permitDirectApp("sw-ks-svc", svcExe); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func addDynamicDirectAppPermitOnConnectV4(eng uintptr, appPath string) error {
+	if eng == 0 || strings.TrimSpace(appPath) == "" {
+		return nil
+	}
+	appBlob, err := fwpmGetAppIdFromFileName(appPath)
+	if err != nil {
+		return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", appPath, err)
+	}
+	defer fwpmFreeMemoryPtr(unsafe.Pointer(&appBlob))
+
+	if err := fwpmTransactionBegin(eng, 0); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = fwpmTransactionAbort(eng)
+		}
+	}()
+
+	cond := []FWPM_FILTER_CONDITION0{
+		{
+			FieldKey:  FWPM_CONDITION_ALE_APP_ID,
+			MatchType: FWP_MATCH_EQUAL,
+			ConditionValue: FWP_CONDITION_VALUE0{
+				Type:  FWP_BYTE_BLOB_TYPE,
+				Value: uintptr(unsafe.Pointer(appBlob)),
+			},
+		},
+	}
+	key := deterministicGUID(fmt.Sprintf("sw-dyn-ks-dir|%s", strings.ToLower(appPath)))
+	if _, err := addFilterReturnID(eng, key, FWPM_FILTER_FLAG_NONE, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Dynamic Direct App KillSwitch Bypass", cond); err != nil {
+		return err
+	}
+	if err := fwpmTransactionCommit(eng); err != nil {
+		return err
+	}
+	committed = true
+	runtime.KeepAlive(cond)
+	return nil
 }

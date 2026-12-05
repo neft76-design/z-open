@@ -85,12 +85,32 @@ type ZapretStrategyPreset struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
 	FileName        string   `json:"file_name"`
+	EngineV2        bool     `json:"engine_v2,omitempty"`
 	QuickTier       bool     `json:"quick_tier"`
 	Priority        int      `json:"priority"`
 	NeedsTimestamps bool     `json:"needs_timestamps"`
 	Summary         string   `json:"summary"`
+	GlobalArgs      []string `json:"global_args,omitempty"`
 	TCPDesyncArgs   []string `json:"tcp_desync_args"`
 	UDPDesyncArgs   []string `json:"udp_desync_args"`
+}
+
+// ResolveWinwsBinary locates Flowseal's packet-desync executable inside installDir,
+// preferring zapret v2 (bin\winws2.exe) and falling back to zapret v1 (bin\winws.exe).
+func ResolveWinwsBinary(installDir string) (exePath string, isV2 bool, ok bool) {
+	dir := strings.TrimSpace(installDir)
+	if dir == "" {
+		return "", false, false
+	}
+	v2 := filepath.Join(dir, "bin", "winws2.exe")
+	if st, err := os.Stat(v2); err == nil && !st.IsDir() {
+		return v2, true, true
+	}
+	v1 := filepath.Join(dir, "bin", "winws.exe")
+	if st, err := os.Stat(v1); err == nil && !st.IsDir() {
+		return v1, false, true
+	}
+	return "", false, false
 }
 
 // quickTierPriority defines the top 6 distinct Flowseal strategies used in "Быстрый подбор"
@@ -119,6 +139,7 @@ func ParseFlowsealStrategiesDir(installDir string) ([]ZapretStrategyPreset, erro
 	}
 	binDir := filepath.Join(dir, "bin") + string(filepath.Separator)
 	listsDir := filepath.Join(dir, "lists") + string(filepath.Separator)
+	luaDir := filepath.Join(dir, "lua") + string(filepath.Separator)
 
 	var presets []ZapretStrategyPreset
 	for _, ent := range entries {
@@ -134,7 +155,7 @@ func ParseFlowsealStrategiesDir(installDir string) ([]ZapretStrategyPreset, erro
 		if err != nil {
 			continue
 		}
-		preset, ok := ParseFlowsealBatContent(name, string(raw), binDir, listsDir)
+		preset, ok := ParseFlowsealBatContentWithLua(name, string(raw), binDir, listsDir, luaDir)
 		if !ok {
 			continue
 		}
@@ -169,7 +190,15 @@ func ParseFlowsealStrategiesDir(installDir string) ([]ZapretStrategyPreset, erro
 
 // ParseFlowsealBatContent parses a single Flowseal general*.bat file into a structured preset.
 func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (ZapretStrategyPreset, bool) {
-	cmdLine := extractWinwsCommandLine(content)
+	baseDir := filepath.Dir(strings.TrimRight(binDir, `\/`))
+	luaDir := filepath.Join(baseDir, "lua") + string(filepath.Separator)
+	return ParseFlowsealBatContentWithLua(fileName, content, binDir, listsDir, luaDir)
+}
+
+// ParseFlowsealBatContentWithLua parses either Flowseal v1 (winws.exe) or v2 (winws2.exe + Lua)
+// general*.bat content into a structured preset.
+func ParseFlowsealBatContentWithLua(fileName, content, binDir, listsDir, luaDir string) (ZapretStrategyPreset, bool) {
+	cmdLine, isV2 := extractWinwsCommandLine(content)
 	if cmdLine == "" {
 		return ZapretStrategyPreset{}, false
 	}
@@ -179,6 +208,10 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 		"%bin%", binDir,
 		"%LISTS%", listsDir,
 		"%lists%", listsDir,
+		"%LUA%", luaDir,
+		"%lua%", luaDir,
+		"%YoutubeWSOptions%", "",
+		"%YoutubeWSProfile%", "",
 		"%GameFilterTCP%", "1024-65535",
 		"%GameFilterUDP%", "1024-65535",
 		"%GameFilter%", "1024-65535",
@@ -189,10 +222,24 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 		return ZapretStrategyPreset{}, false
 	}
 
+	var globalArgs []string
+	seenGlobal := make(map[string]bool)
+	addGlobal := func(tok string) {
+		if !seenGlobal[tok] {
+			seenGlobal[tok] = true
+			globalArgs = append(globalArgs, tok)
+		}
+	}
+
 	// Split into --new blocks.
 	var blocks [][]string
 	var cur []string
 	for _, tok := range tokens {
+		lt := strings.ToLower(tok)
+		if strings.HasPrefix(lt, "--blob=") || strings.HasPrefix(lt, "--lua-init=") {
+			addGlobal(tok)
+			continue
+		}
 		if tok == "--new" {
 			if len(cur) > 0 {
 				blocks = append(blocks, cur)
@@ -221,7 +268,10 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 
 		for _, tok := range blk {
 			lt := strings.ToLower(tok)
-			if strings.HasPrefix(lt, "--wf-") {
+			if strings.HasPrefix(lt, "--wf-") ||
+				strings.HasPrefix(lt, "--template=") ||
+				strings.HasPrefix(lt, "--import=") ||
+				strings.HasPrefix(lt, "--name=") {
 				continue
 			}
 			if strings.HasPrefix(lt, "--filter-tcp=") {
@@ -238,6 +288,12 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 				}
 				continue
 			}
+			if strings.HasPrefix(lt, "--filter-l7=") {
+				if strings.Contains(lt, "quic") {
+					isUDP443 = true
+				}
+				continue
+			}
 			if strings.HasPrefix(lt, "--hostlist=") {
 				if strings.Contains(lt, "list-google.txt") {
 					isGoogle = true
@@ -247,7 +303,7 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 				}
 				continue
 			}
-			if strings.HasPrefix(lt, "--hostlist-") || strings.HasPrefix(lt, "--ipset") || strings.HasPrefix(lt, "--filter-l7=") {
+			if strings.HasPrefix(lt, "--hostlist-") || strings.HasPrefix(lt, "--ipset") {
 				if strings.Contains(lt, "ipset-all.txt") {
 					isIpsetAll = true
 				}
@@ -293,12 +349,19 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 		return ZapretStrategyPreset{}, false
 	}
 	if len(bestUDP) == 0 {
-		// Standard fallback QUIC fake desync when a preset omits UDP/443.
-		fakeQuic := filepath.Join(strings.TrimRight(binDir, `\/`), "quic_initial_www_google_com.bin")
-		bestUDP = []string{
-			"--dpi-desync=fake",
-			"--dpi-desync-repeats=6",
-			"--dpi-desync-fake-quic=" + fakeQuic,
+		if isV2 {
+			bestUDP = []string{
+				"--payload=quic_initial",
+				"--lua-desync=fake:blob=quic_google:repeats=6",
+			}
+		} else {
+			// Standard fallback QUIC fake desync when a preset omits UDP/443.
+			fakeQuic := filepath.Join(strings.TrimRight(binDir, `\/`), "quic_initial_www_google_com.bin")
+			bestUDP = []string{
+				"--dpi-desync=fake",
+				"--dpi-desync-repeats=6",
+				"--dpi-desync-fake-quic=" + fakeQuic,
+			}
 		}
 	}
 
@@ -313,7 +376,8 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 
 	needsTS := false
 	for _, a := range bestTCP {
-		if strings.Contains(strings.ToLower(a), "fooling=ts") || strings.Contains(strings.ToLower(a), ",ts") {
+		la := strings.ToLower(a)
+		if strings.Contains(la, "fooling=ts") || strings.Contains(la, ",ts") || strings.Contains(la, "tcp_ts=") {
 			needsTS = true
 			break
 		}
@@ -323,10 +387,12 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 		ID:              id,
 		Name:            friendlyPresetName(id),
 		FileName:        fileName,
+		EngineV2:        isV2,
 		QuickTier:       quick,
 		Priority:        prio,
 		NeedsTimestamps: needsTS,
 		Summary:         summarizeDesyncArgs(bestTCP),
+		GlobalArgs:      globalArgs,
 		TCPDesyncArgs:   bestTCP,
 		UDPDesyncArgs:   bestUDP,
 	}, true
@@ -335,6 +401,7 @@ func ParseFlowsealBatContent(fileName, content, binDir, listsDir string) (Zapret
 // WinwsBuildOptions controls optional extra profiles (such as Discord UDP voice and discord.media TCP ports).
 type WinwsBuildOptions struct {
 	BinDir             string
+	LuaDir             string
 	EnableDiscordVoice bool
 }
 
@@ -381,7 +448,7 @@ func BuildIsolatedWinwsArgsWithOptions(
 			if strings.HasPrefix(lt, "--wf-l3=") {
 				hasWfL3 = true
 			}
-			if strings.Contains(lt, "fooling=ts") {
+			if strings.Contains(lt, "fooling=ts") || strings.Contains(lt, "tcp_ts=") {
 				needsTS = true
 			}
 		}
@@ -402,7 +469,14 @@ func BuildIsolatedWinwsArgsWithOptions(
 
 	wfTCP := "--wf-tcp=80,443"
 	wfUDP := "--wf-udp=443"
-	if opts.EnableDiscordVoice {
+	if preset.EngineV2 {
+		wfTCP = "--wf-tcp-out=80,443"
+		wfUDP = "--wf-udp-out=443"
+		if opts.EnableDiscordVoice {
+			wfTCP = "--wf-tcp-out=80,443,2053,2083,2087,2096,8443"
+			wfUDP = "--wf-udp-out=443,19294-19344,50000-50100"
+		}
+	} else if opts.EnableDiscordVoice {
 		wfTCP = "--wf-tcp=80,443,2053,2083,2087,2096,8443"
 		wfUDP = "--wf-udp=443,19294-19344,50000-50100"
 	}
@@ -412,6 +486,18 @@ func BuildIsolatedWinwsArgsWithOptions(
 		"--wf-l3=ipv4",
 		wfTCP,
 		wfUDP,
+	}
+	if preset.EngineV2 {
+		if len(preset.GlobalArgs) > 0 {
+			args = append(args, preset.GlobalArgs...)
+		} else if strings.TrimSpace(opts.LuaDir) != "" {
+			for _, luaName := range []string{"blobs.lua", "zapret-lib.lua", "zapret-antidpi.lua"} {
+				lp := filepath.Join(opts.LuaDir, luaName)
+				if _, err := os.Stat(lp); err == nil {
+					args = append(args, "--lua-init=@"+lp)
+				}
+			}
+		}
 	}
 
 	scopeArgs := func() []string {
@@ -441,11 +527,15 @@ func BuildIsolatedWinwsArgsWithOptions(
 		if strings.TrimSpace(excludeIpsetPath) != "" {
 			args = append(args, "--ipset-exclude="+excludeIpsetPath)
 		}
-		args = append(args, "--dpi-desync=fake", "--dpi-desync-repeats=6")
-		if opts.BinDir != "" {
-			discBin := filepath.Join(opts.BinDir, "ACTIVE_DISCORD_UDP.bin")
-			if _, err := os.Stat(discBin); err == nil {
-				args = append(args, "--dpi-desync-fake-discord="+discBin, "--dpi-desync-fake-stun="+discBin)
+		if preset.EngineV2 {
+			args = append(args, "--payload=discord_ip_discovery,stun", "--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6")
+		} else {
+			args = append(args, "--dpi-desync=fake", "--dpi-desync-repeats=6")
+			if opts.BinDir != "" {
+				discBin := filepath.Join(opts.BinDir, "ACTIVE_DISCORD_UDP.bin")
+				if _, err := os.Stat(discBin); err == nil {
+					args = append(args, "--dpi-desync-fake-discord="+discBin, "--dpi-desync-fake-stun="+discBin)
+				}
 			}
 		}
 		args = append(args, "--new")
@@ -466,21 +556,33 @@ func BuildIsolatedWinwsArgsWithOptions(
 	return args, preset.NeedsTimestamps, nil
 }
 
-func extractWinwsCommandLine(content string) string {
+func extractWinwsCommandLine(content string) (string, bool) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	var merged strings.Builder
 	capturing := false
+	isV2 := false
 	for _, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
 		if !capturing {
-			idx := strings.Index(strings.ToLower(line), "winws.exe")
+			lower := strings.ToLower(line)
+			marker := "winws2.exe"
+			idx := strings.Index(lower, marker)
+			if idx >= 0 {
+				isV2 = true
+			} else {
+				marker = "winws.exe"
+				idx = strings.Index(lower, marker)
+			}
 			if idx < 0 {
 				continue
 			}
-			rest := line[idx+len("winws.exe"):]
+			rest := line[idx+len(marker):]
 			rest = strings.TrimLeft(rest, `"' `)
 			capturing = true
 			line = rest
+		} else if line == "" {
+			// Flowseal v2 .bat files place blank lines directly after '^' line continuations.
+			continue
 		}
 		cont := strings.HasSuffix(line, "^")
 		if cont {
@@ -496,7 +598,7 @@ func extractWinwsCommandLine(content string) string {
 			break
 		}
 	}
-	return strings.TrimSpace(merged.String())
+	return strings.TrimSpace(merged.String()), isV2
 }
 
 func splitBatchArgs(s string) []string {
@@ -526,6 +628,10 @@ func splitBatchArgs(s string) []string {
 
 func isDesyncArg(lt string) bool {
 	return strings.HasPrefix(lt, "--dpi-desync") ||
+		strings.HasPrefix(lt, "--lua-desync=") ||
+		strings.HasPrefix(lt, "--payload=") ||
+		strings.HasPrefix(lt, "--out-range=") ||
+		strings.HasPrefix(lt, "--in-range=") ||
 		strings.HasPrefix(lt, "--ip-id=") ||
 		strings.HasPrefix(lt, "--orig-") ||
 		strings.HasPrefix(lt, "--dup") ||
@@ -554,11 +660,33 @@ func friendlyPresetName(id string) string {
 
 func summarizeDesyncArgs(args []string) string {
 	var method, fooling, seqovl, repeats string
+	var luaMethods []string
+	seenLua := make(map[string]bool)
 	for _, a := range args {
 		la := strings.ToLower(a)
 		switch {
 		case strings.HasPrefix(la, "--dpi-desync="):
 			method = strings.TrimPrefix(a, "--dpi-desync=")
+		case strings.HasPrefix(la, "--lua-desync="):
+			val := strings.TrimPrefix(a, "--lua-desync=")
+			fn := val
+			if colon := strings.IndexByte(val, ':'); colon >= 0 {
+				fn = val[:colon]
+			}
+			if fn != "" && !seenLua[fn] {
+				seenLua[fn] = true
+				luaMethods = append(luaMethods, fn)
+			}
+			for _, part := range strings.Split(val, ":") {
+				lp := strings.ToLower(part)
+				if strings.HasPrefix(lp, "repeats=") && repeats == "" {
+					repeats = "x" + strings.TrimPrefix(lp, "repeats=")
+				} else if strings.HasPrefix(lp, "seqovl=") && seqovl == "" {
+					seqovl = "seqovl=" + strings.TrimPrefix(lp, "seqovl=")
+				} else if strings.HasPrefix(lp, "tcp_ts=") && fooling == "" {
+					fooling = "tcp_ts"
+				}
+			}
 		case strings.HasPrefix(la, "--dpi-desync-fooling="):
 			fooling = strings.TrimPrefix(a, "--dpi-desync-fooling=")
 		case strings.HasPrefix(la, "--dpi-desync-split-seqovl="):
@@ -566,6 +694,9 @@ func summarizeDesyncArgs(args []string) string {
 		case strings.HasPrefix(la, "--dpi-desync-repeats="):
 			repeats = "x" + strings.TrimPrefix(a, "--dpi-desync-repeats=")
 		}
+	}
+	if method == "" && len(luaMethods) > 0 {
+		method = "lua: " + strings.Join(luaMethods, "+")
 	}
 	var parts []string
 	if method != "" {

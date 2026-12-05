@@ -56,6 +56,9 @@ func NewProcessWatcher(pol *core.PoolPolicy, dllPath string, pub *SharedStatePub
 			}
 		}
 		for _, s := range pool.Services {
+			if pol.SystemWideDefault && slot == 0 {
+				continue
+			}
 			if t := strings.TrimSpace(s); t != "" {
 				svcSlot[t] = slot
 			}
@@ -118,6 +121,12 @@ func (w *ProcessWatcher) classifyImagePath(imgPath string) (watchTarget, bool, c
 	}
 	// 1. Explicit user assignment ALWAYS takes top priority.
 	if slot, inPool := w.appToSlot[norm]; inPool {
+		// In Global mode (SystemWideDefault), pool1 already owns default routes & OS DNS and kernel WFP
+		// governs explicit Pool1Apps fail-closed; injecting MODE_POOL1 hooks is unnecessary and lets any
+		// previously injected DLL cleanly drop to MODE_NONE passthrough.
+		if w.pol.SystemWideDefault && slot == 0 {
+			return watchTarget{}, false, core.DynamicAppMatchResult{}
+		}
 		return watchTarget{mode: shmModePool1, slot: slot}, true, core.DynamicAppMatchResult{}
 	}
 	if w.pool2Apps[norm] {
@@ -179,6 +188,7 @@ func (w *ProcessWatcher) attachTarget(pid uint32, tgt watchTarget, imgPath strin
 		w.attached[pid] = true
 		return
 	}
+	loaded, stale := checkShieldModuleState(pid, w.dllPath)
 	if err := w.pub.PublishPidPoolConfig(pid, tgt.mode, tgt.slot); err != nil {
 		w.failures[pid]++
 		if w.failures[pid] == 1 {
@@ -186,10 +196,18 @@ func (w *ProcessWatcher) attachTarget(pid uint32, tgt watchTarget, imgPath strin
 		}
 		return
 	}
-	if err := InjectProcessByPID(pid, w.dllPath); err != nil {
-		w.failures[pid]++
-		log.Printf("watcher: inject pid=%d (mode=%d, slot=%d) attempt=%d failed: %v", pid, tgt.mode, tgt.slot, w.failures[pid], err)
+	if loaded && stale {
+		log.Printf("watcher: WARN pid=%d holds stale snc-env-guard DLL in memory (restart application required)", pid)
+		w.attached[pid] = true
+		delete(w.failures, pid)
 		return
+	}
+	if !loaded {
+		if err := InjectProcessByPID(pid, w.dllPath); err != nil {
+			w.failures[pid]++
+			log.Printf("watcher: inject pid=%d (mode=%d, slot=%d) attempt=%d failed: %v", pid, tgt.mode, tgt.slot, w.failures[pid], err)
+			return
+		}
 	}
 	if dynMatch.Matched {
 		log.Printf("watcher: dynamic preset matched %s (rule=%s via=%s -> %s, pid=%d)", filepath.Base(imgPath), dynMatch.RuleID, dynMatch.MatchedBy, dynMatch.Target, pid)
@@ -267,16 +285,17 @@ func (w *ProcessWatcher) scanOnce() {
 		}
 	}
 
-	// 3. Attach to newly discovered VPN Pool, Direct Pool, or Dynamic Preset processes & services.
+	// 3. Attach to newly discovered VPN Pool, Direct Pool, or Dynamic Preset processes & services
+	// (and ensure dynamic WFP rules are applied even if the first discovery raced TUN startup).
 	for pid, tgt := range targets {
-		if w.attached[pid] || w.failures[pid] >= 3 {
-			continue
-		}
 		dm := dynMatches[pid]
 		if dm.Matched && w.wfpMgr != nil {
 			if err := w.wfpMgr.AddDynamicAppToPool(w.pol, dm.Target, imgPaths[pid]); err != nil {
 				log.Printf("watcher: dynamic WFP update for %s failed: %v", filepath.Base(imgPaths[pid]), err)
 			}
+		}
+		if w.attached[pid] || w.failures[pid] >= 3 {
+			continue
 		}
 		w.attachTarget(pid, tgt, imgPaths[pid], dm)
 	}

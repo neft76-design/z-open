@@ -23,7 +23,10 @@ const (
 	FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT uint32 = 0x00000008
 	FWPM_FILTER_FLAG_INDEXED           uint32 = 0x00000040
 
-	FWP_MATCH_EQUAL uint32 = 0
+	FWP_MATCH_EQUAL         uint32 = 0
+	FWP_MATCH_FLAGS_ALL_SET uint32 = 6
+
+	FWP_CONDITION_FLAG_IS_LOOPBACK uint32 = 0x00000001
 
 	FWP_EMPTY                    uint32 = 0
 	FWP_UINT8                    uint32 = 1
@@ -34,6 +37,7 @@ const (
 	FWP_SID                      uint32 = 13
 	FWP_SECURITY_DESCRIPTOR_TYPE uint32 = 14
 	FWP_V4_ADDR_MASK             uint32 = 256
+	FWP_V6_ADDR_MASK             uint32 = 257
 
 	FWP_ACTION_FLAG_TERMINATING uint32 = 0x00001000
 	FWP_ACTION_BLOCK            uint32 = 0x00000001 | FWP_ACTION_FLAG_TERMINATING
@@ -113,6 +117,24 @@ var (
 		Data3: 0x4969,
 		Data4: [8]byte{0xb7, 0xf3, 0xbd, 0xa5, 0xd3, 0x28, 0x90, 0xa4},
 	}
+	FWPM_CONDITION_IP_LOCAL_ADDRESS = windows.GUID{
+		Data1: 0xd9ee00de,
+		Data2: 0xc1ef,
+		Data3: 0x4617,
+		Data4: [8]byte{0xbf, 0xe3, 0xff, 0xd8, 0xf5, 0xa0, 0x89, 0x57},
+	}
+	FWPM_CONDITION_IP_LOCAL_PORT = windows.GUID{
+		Data1: 0x0c1ba1af,
+		Data2: 0x5765,
+		Data3: 0x453f,
+		Data4: [8]byte{0xaf, 0x22, 0xa8, 0xf7, 0x91, 0xac, 0x77, 0x5b},
+	}
+	FWPM_CONDITION_FLAGS = windows.GUID{
+		Data1: 0x632ce23b,
+		Data2: 0x5167,
+		Data3: 0x435c,
+		Data4: [8]byte{0x86, 0xd7, 0xe9, 0x03, 0x68, 0x4a, 0xa8, 0x0c},
+	}
 	FWPM_CONDITION_IP_REMOTE_ADDRESS = windows.GUID{
 		Data1: 0xb235ae9a,
 		Data2: 0x1d64,
@@ -181,6 +203,11 @@ type FWP_CONDITION_VALUE0 FWP_VALUE0
 type FWP_V4_ADDR_AND_MASK struct {
 	Addr uint32
 	Mask uint32
+}
+
+type FWP_V6_ADDR_AND_MASK struct {
+	Addr         [16]byte
+	PrefixLength uint8
 }
 
 type FWPM_FILTER_CONDITION0 struct {

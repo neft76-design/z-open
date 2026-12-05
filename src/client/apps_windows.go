@@ -120,6 +120,8 @@ func ListInstalledApps() []DiscoveredApp {
 		}
 	}
 
+	localAppData := os.Getenv("LOCALAPPDATA")
+	appData := os.Getenv("APPDATA")
 	known := []struct {
 		name string
 		path string
@@ -128,13 +130,18 @@ func ListInstalledApps() []DiscoveredApp {
 		{"Microsoft Edge", `C:\Program Files\Microsoft\Edge\Application\msedge.exe`},
 		{"Google Chrome", `C:\Program Files\Google\Chrome\Application\chrome.exe`},
 		{"Google Chrome", `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`},
+		{"Google Chrome", filepath.Join(localAppData, `Google\Chrome\Application\chrome.exe`)},
 		{"Mozilla Firefox", `C:\Program Files\Mozilla Firefox\firefox.exe`},
+		{"Mozilla Firefox", filepath.Join(localAppData, `Mozilla Firefox\firefox.exe`)},
 		{"Brave Browser", `C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe`},
-		{"Yandex Browser", filepath.Join(os.Getenv("LOCALAPPDATA"), `Yandex\YandexBrowser\Application\browser.exe`)},
-		{"Opera", filepath.Join(os.Getenv("LOCALAPPDATA"), `Programs\Opera\opera.exe`)},
-		{"Telegram Desktop", filepath.Join(os.Getenv("APPDATA"), `Telegram Desktop\Telegram.exe`)},
-		{"Discord", filepath.Join(os.Getenv("LOCALAPPDATA"), `Discord\Update.exe`)},
-		{"Visual Studio Code", filepath.Join(os.Getenv("LOCALAPPDATA"), `Programs\Microsoft VS Code\Code.exe`)},
+		{"Brave Browser", filepath.Join(localAppData, `BraveSoftware\Brave-Browser\Application\brave.exe`)},
+		{"Vivaldi", filepath.Join(localAppData, `Vivaldi\Application\vivaldi.exe`)},
+		{"Vivaldi", `C:\Program Files\Vivaldi\Application\vivaldi.exe`},
+		{"Yandex Browser", filepath.Join(localAppData, `Yandex\YandexBrowser\Application\browser.exe`)},
+		{"Opera", filepath.Join(localAppData, `Programs\Opera\opera.exe`)},
+		{"Telegram Desktop", filepath.Join(appData, `Telegram Desktop\Telegram.exe`)},
+		{"Discord", filepath.Join(localAppData, `Discord\Update.exe`)},
+		{"Visual Studio Code", filepath.Join(localAppData, `Programs\Microsoft VS Code\Code.exe`)},
 		{"Steam", `C:\Program Files (x86)\Steam\steam.exe`},
 	}
 	for _, k := range known {
@@ -142,6 +149,7 @@ func ListInstalledApps() []DiscoveredApp {
 	}
 
 	for _, root := range []registry.Key{registry.LOCAL_MACHINE, registry.CURRENT_USER} {
+		scanAppPathsKey(root, `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths`, addCandidate)
 		for _, sub := range []string{
 			`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
 			`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
@@ -150,10 +158,10 @@ func ListInstalledApps() []DiscoveredApp {
 		}
 	}
 
-	// Quick Start Menu .lnk resolution (bounded 6s timeout).
+	// Quick Start Menu & Desktop .lnk resolution (bounded 6s timeout).
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	psScript := `$sh=New-Object -ComObject WScript.Shell; @($env:ProgramData+'\Microsoft\Windows\Start Menu\Programs',$env:AppData+'\Microsoft\Windows\Start Menu\Programs') | ForEach-Object { if(Test-Path $_){ Get-ChildItem -Path $_ -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | Select-Object -First 80 } } | ForEach-Object { try { $sc=$sh.CreateShortcut($_.FullName); if($sc.TargetPath -like '*.exe'){ [pscustomobject]@{n=[IO.Path]::GetFileNameWithoutExtension($_.Name); p=$sc.TargetPath} } } catch {} } | ConvertTo-Json -Compress`
+	psScript := `$sh=New-Object -ComObject WScript.Shell; @($env:ProgramData+'\Microsoft\Windows\Start Menu\Programs',$env:AppData+'\Microsoft\Windows\Start Menu\Programs',$env:USERPROFILE+'\Desktop',$env:PUBLIC+'\Desktop') | ForEach-Object { if($_ -and (Test-Path $_)){ Get-ChildItem -Path $_ -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | Select-Object -First 400 } } | ForEach-Object { try { $sc=$sh.CreateShortcut($_.FullName); if($sc.TargetPath -like '*.exe'){ [pscustomobject]@{n=[IO.Path]::GetFileNameWithoutExtension($_.Name); p=$sc.TargetPath} } } catch {} } | ConvertTo-Json -Compress`
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", psScript)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if out, err := cmd.Output(); err == nil {
@@ -179,6 +187,29 @@ func ListInstalledApps() []DiscoveredApp {
 	}
 
 	return sortApps(byPath)
+}
+
+func scanAppPathsKey(root registry.Key, subPath string, addFn func(string, string)) {
+	k, err := registry.OpenKey(root, subPath, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	names, err := k.ReadSubKeyNames(-1)
+	if err != nil {
+		return
+	}
+	for _, n := range names {
+		sk, err := registry.OpenKey(k, n, registry.QUERY_VALUE)
+		if err != nil {
+			continue
+		}
+		exePath, _, _ := sk.GetStringValue("")
+		sk.Close()
+		if exePath != "" {
+			addFn(friendlyAppName(n), exePath)
+		}
+	}
 }
 
 func scanUninstallKey(root registry.Key, subPath string, addFn func(string, string)) {
@@ -242,6 +273,10 @@ func friendlyAppName(base string) string {
 		return "Google Chrome"
 	case "firefox":
 		return "Mozilla Firefox"
+	case "vivaldi":
+		return "Vivaldi"
+	case "brave":
+		return "Brave Browser"
 	case "code":
 		return "Visual Studio Code"
 	default:
@@ -251,7 +286,7 @@ func friendlyAppName(base string) string {
 
 func categorizeExe(lowerBase string) string {
 	switch {
-	case strings.Contains(lowerBase, "edge") || strings.Contains(lowerBase, "chrome") || strings.Contains(lowerBase, "firefox") || strings.Contains(lowerBase, "opera") || strings.Contains(lowerBase, "brave") || strings.Contains(lowerBase, "browser"):
+	case strings.Contains(lowerBase, "edge") || strings.Contains(lowerBase, "chrome") || strings.Contains(lowerBase, "firefox") || strings.Contains(lowerBase, "opera") || strings.Contains(lowerBase, "brave") || strings.Contains(lowerBase, "vivaldi") || strings.Contains(lowerBase, "browser"):
 		return "browser"
 	case strings.Contains(lowerBase, "telegram") || strings.Contains(lowerBase, "discord") || strings.Contains(lowerBase, "whatsapp") || strings.Contains(lowerBase, "slack") || strings.Contains(lowerBase, "zoom"):
 		return "messenger"

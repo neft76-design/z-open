@@ -1,7 +1,9 @@
 package core
 
 import (
+	"archive/zip"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,6 +213,213 @@ func TestDPIDirectRoutingAndSplitDNS(t *testing.T) {
 	for _, want := range []string{"19294-19344,50000-50100", "--filter-l7=discord,stun", "--hostlist-domains=discord.media", "2053,2083,2087,2096,8443"} {
 		if !strings.Contains(dJoined, want) {
 			t.Fatalf("expected Discord voice arg %q in %s", want, dJoined)
+		}
+	}
+}
+
+func TestParseFlowsealV2BatAndBuildIsolatedArgs(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	luaDir := filepath.Join(tmp, "lua")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(luaDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "winws2.exe"), []byte("MZ"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, lf := range []string{"blobs.lua", "zapret-lib.lua", "zapret-antidpi.lua"} {
+		if err := os.WriteFile(filepath.Join(luaDir, lf), []byte("-- stub"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exe, isV2, ok := ResolveWinwsBinary(tmp)
+	if !ok || !isV2 || filepath.Base(exe) != "winws2.exe" {
+		t.Fatalf("ResolveWinwsBinary(v2) = (%q, %v, %v), want winws2.exe v2=true ok=true", exe, isV2, ok)
+	}
+
+	batALT11 := `@echo off
+set "BIN=%~dp0bin\"
+set "LISTS=%~dp0lists\"
+set "LUA=%~dp0lua\"
+
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,2053,2083,2087,2096,8443,%GameFilterTCP% --wf-udp-out=443,19294-19344,50000-50100,%GameFilterUDP% %YoutubeWSOptions% ^
+
+--blob=zero4:0x00000000 ^
+
+--lua-init=@"%LUA%blobs.lua" ^
+--lua-init=@"%LUA%zapret-lib.lua" ^
+--lua-init=@"%LUA%zapret-antidpi.lua" ^
+
+--template=i ^
+--ipset-exclude="%LISTS%ipset-exclude.txt" ^
+--new ^
+
+%YoutubeWSProfile% ^
+--name="Domain Quic" ^
+--filter-udp=443 ^
+--hostlist="%LISTS%list-general.txt" ^
+--payload=quic_initial ^
+--lua-desync=fake:blob=quic_google2:repeats=4 ^
+--new ^
+
+--name="Youtube" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-google.txt" ^
+--payload=tls_client_hello ^
+--lua-desync=fake:blob=zero4:tcp_seq=-10000:ip_id=zero:repeats=7 ^
+--lua-desync=multisplit:pos=sld,sld+3,endhost-1:seqovl=600:seqovl_pattern=tls_google3:ip_id=zero ^
+--new ^
+
+--name="Domain TLS" ^
+--filter-tcp=80,443 ^
+--hostlist="%LISTS%list-general.txt" ^
+--payload=tls_client_hello ^
+--lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=8
+`
+	batEXP := `@echo off
+set "BIN=%~dp0bin\"
+set "LISTS=%~dp0lists\"
+set "LUA=%~dp0lua\"
+start "zapret" /min "%BIN%winws2.exe" --wf-tcp-out=80,443 --wf-udp-out=443 ^
+
+--blob=zero4:0x00000000 ^
+--lua-init=@"%LUA%blobs.lua" ^
+--lua-init="zero256=string.rep(string.char(0),256)" ^
+--new ^
+
+--name="Domain Quic" ^
+--filter-l7=quic ^
+--hostlist="%LISTS%list-general.txt" ^
+--payload=quic_initial ^
+--lua-desync=fake:blob=quic_google2:repeats=4:ip_id=zero ^
+--new ^
+
+--name="Youtube" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-google.txt" ^
+--payload=tls_client_hello ^
+--lua-desync=hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero
+`
+	if err := os.WriteFile(filepath.Join(tmp, "general (ALT11).bat"), []byte(batALT11), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "general (EXP).bat"), []byte(batEXP), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	presets, err := ParseFlowsealStrategiesDir(tmp)
+	if err != nil {
+		t.Fatalf("ParseFlowsealStrategiesDir(v2) failed: %v", err)
+	}
+	if len(presets) != 2 {
+		t.Fatalf("expected 2 v2 presets, got %d", len(presets))
+	}
+	p0 := presets[0]
+	if !p0.EngineV2 || p0.ID != "general (ALT11)" || len(p0.GlobalArgs) < 4 {
+		t.Fatalf("unexpected v2 ALT11 preset: %+v", p0)
+	}
+	if !strings.Contains(strings.ToLower(p0.Summary), "lua:") {
+		t.Fatalf("expected readable v2 lua summary, got %q", p0.Summary)
+	}
+	if !presets[1].NeedsTimestamps {
+		t.Fatalf("expected NeedsTimestamps=true for tcp_ts=-600000 in EXP preset")
+	}
+
+	args, _, err := BuildIsolatedWinwsArgsWithOptions(&p0, "", 14, `C:\ProgramData\SNC-Client\dpi-hostlist.txt`, `C:\ProgramData\SNC-Client\dpi-exclude.txt`, `C:\ProgramData\SNC-Client\dpi-ipset-exclude.txt`, WinwsBuildOptions{
+		BinDir:             binDir,
+		LuaDir:             luaDir,
+		EnableDiscordVoice: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildIsolatedWinwsArgsWithOptions(v2) failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--wf-iface=14",
+		"--wf-l3=ipv4",
+		"--wf-tcp-out=80,443,2053,2083,2087,2096,8443",
+		"--wf-udp-out=443,19294-19344,50000-50100",
+		"--blob=zero4:0x00000000",
+		"--lua-init=@" + filepath.Join(luaDir, "blobs.lua"),
+		"--payload=discord_ip_discovery,stun",
+		"--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6",
+		"--hostlist=C:\\ProgramData\\SNC-Client\\dpi-hostlist.txt",
+		"--ipset-exclude=C:\\ProgramData\\SNC-Client\\dpi-ipset-exclude.txt",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected v2 arg %q in %s", want, joined)
+		}
+	}
+}
+
+func TestParseRealFlowseal200ZipIfPresent(t *testing.T) {
+	zipPath := strings.TrimSpace(os.Getenv("SNC_FLOWSEAL_V2_ZIP"))
+	if zipPath == "" {
+		t.Skip("SNC_FLOWSEAL_V2_ZIP not set")
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	defer zr.Close()
+
+	dst := t.TempDir()
+	batCount := 0
+	for _, f := range zr.File {
+		rel := strings.TrimPrefix(strings.ReplaceAll(f.Name, `\`, "/"), "zapret-discord-youtube-2.0.0/")
+		if rel == "" || f.FileInfo().IsDir() {
+			continue
+		}
+		target := filepath.Join(dst, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			t.Fatal(err)
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := os.Create(target)
+		if err != nil {
+			rc.Close()
+			t.Fatal(err)
+		}
+		_, err = io.Copy(out, rc)
+		out.Close()
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(strings.ToLower(rel), ".bat") && !strings.HasPrefix(strings.ToLower(rel), "service") {
+			batCount++
+		}
+	}
+
+	exe, isV2, ok := ResolveWinwsBinary(dst)
+	if !ok || !isV2 || filepath.Base(exe) != "winws2.exe" {
+		t.Fatalf("ResolveWinwsBinary(real 2.0.0) = (%q, %v, %v)", exe, isV2, ok)
+	}
+	presets, err := ParseFlowsealStrategiesDir(dst)
+	if err != nil {
+		t.Fatalf("ParseFlowsealStrategiesDir(real 2.0.0) failed: %v", err)
+	}
+	if len(presets) != batCount || batCount < 15 {
+		t.Fatalf("parsed %d of %d Flowseal 2.0.0 .bat strategies (expected all >=15)", len(presets), batCount)
+	}
+	for _, p := range presets {
+		if !p.EngineV2 || len(p.TCPDesyncArgs) == 0 || len(p.UDPDesyncArgs) == 0 || len(p.GlobalArgs) == 0 {
+			t.Fatalf("incomplete parsed Flowseal 2.0.0 preset %q: %+v", p.ID, p)
+		}
+		args, _, err := BuildIsolatedWinwsArgsWithOptions(&p, "", 14, "host.txt", "ex.txt", "ipex.txt", WinwsBuildOptions{
+			BinDir:             filepath.Join(dst, "bin"),
+			LuaDir:             filepath.Join(dst, "lua"),
+			EnableDiscordVoice: true,
+		})
+		if err != nil || len(args) == 0 {
+			t.Fatalf("BuildIsolatedWinwsArgsWithOptions failed for %q: %v", p.ID, err)
 		}
 	}
 }

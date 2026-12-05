@@ -128,11 +128,10 @@ func (a *NexusApp) zapretAPIURL() string {
 
 func (a *NexusApp) readZapretMeta() (ZapretComponentMeta, bool) {
 	dir := a.zapretDir()
-	winws := filepath.Join(dir, "bin", "winws.exe")
-	divert := filepath.Join(dir, "bin", "WinDivert64.sys")
-	if _, err := os.Stat(winws); err != nil {
+	if _, _, ok := core.ResolveWinwsBinary(dir); !ok {
 		return ZapretComponentMeta{}, false
 	}
+	divert := filepath.Join(dir, "bin", "WinDivert64.sys")
 	if _, err := os.Stat(divert); err != nil {
 		return ZapretComponentMeta{}, false
 	}
@@ -384,6 +383,7 @@ func (a *NexusApp) CheckZapretUpdate() (ZapretUpdateInfo, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		info.Error = "не удалось проверить обновления GitHub: " + sanitizeLogMessage(err.Error(), a.sensIPs)
+		a.addLog("DPI-Direct: " + info.Error)
 		a.storeZapretUpdate(info)
 		return info, errors.New(info.Error)
 	}
@@ -391,6 +391,7 @@ func (a *NexusApp) CheckZapretUpdate() (ZapretUpdateInfo, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		info.Error = fmt.Sprintf("GitHub API вернул HTTP %d", resp.StatusCode)
+		a.addLog("DPI-Direct: " + info.Error)
 		a.storeZapretUpdate(info)
 		return info, errors.New(info.Error)
 	}
@@ -398,6 +399,7 @@ func (a *NexusApp) CheckZapretUpdate() (ZapretUpdateInfo, error) {
 	var rel ghLatestRelease
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&rel); err != nil {
 		info.Error = "ошибка разбора ответа GitHub Releases: " + err.Error()
+		a.addLog("DPI-Direct: " + info.Error)
 		a.storeZapretUpdate(info)
 		return info, errors.New(info.Error)
 	}
@@ -466,10 +468,13 @@ func (a *NexusApp) InstallOrUpdateZapret() (DashboardState, error) {
 
 	upd, err := a.CheckZapretUpdate()
 	if err != nil {
+		a.addLog("DPI-Direct: ошибка проверки релиза: " + err.Error())
 		return a.GetDashboardState(), err
 	}
 	if upd.DownloadURL == "" {
-		return a.GetDashboardState(), errors.New("в последнем релизе Flowseal не найден .zip архив")
+		msg := "в последнем релизе Flowseal не найден .zip архив"
+		a.addLog("DPI-Direct: " + msg)
+		return a.GetDashboardState(), errors.New(msg)
 	}
 
 	a.setZapretDownloadState(true, fmt.Sprintf("Скачивание Flowseal %s...", upd.LatestVersion))
@@ -482,7 +487,9 @@ func (a *NexusApp) InstallOrUpdateZapret() (DashboardState, error) {
 
 	shaHex, err := downloadFileWithSHA256(upd.DownloadURL, tmpZip, 90*time.Second)
 	if err != nil {
-		return a.GetDashboardState(), fmt.Errorf("ошибка скачивания Zapret: %w", err)
+		msg := fmt.Sprintf("ошибка скачивания Zapret: %v", err)
+		a.addLog("DPI-Direct: " + msg)
+		return a.GetDashboardState(), errors.New(msg)
 	}
 
 	a.setZapretDownloadState(true, "Распаковка и проверка файлов...")
@@ -490,25 +497,45 @@ func (a *NexusApp) InstallOrUpdateZapret() (DashboardState, error) {
 	_ = os.RemoveAll(stageDir)
 	if err := extractFlowsealZip(tmpZip, stageDir); err != nil {
 		_ = os.RemoveAll(stageDir)
-		return a.GetDashboardState(), fmt.Errorf("ошибка распаковки архива Flowseal: %w", err)
+		msg := fmt.Sprintf("ошибка распаковки архива Flowseal: %v", err)
+		a.addLog("DPI-Direct: " + msg)
+		return a.GetDashboardState(), errors.New(msg)
 	}
 
-	// Verify essential binaries and strategies exist in extracted staging directory.
-	for _, reqRel := range []string{
-		filepath.Join("bin", "winws.exe"),
+	// Verify essential binaries (zapret v2 winws2.exe + lua or zapret v1 winws.exe) and strategies exist.
+	_, isV2, hasWinws := core.ResolveWinwsBinary(stageDir)
+	if !hasWinws {
+		_ = os.RemoveAll(stageDir)
+		msg := "в архиве отсутствует обязательный файл bin\\winws2.exe или bin\\winws.exe"
+		a.addLog("DPI-Direct: " + msg)
+		return a.GetDashboardState(), errors.New(msg)
+	}
+	reqFiles := []string{
 		filepath.Join("bin", "WinDivert64.sys"),
 		filepath.Join("bin", "WinDivert.dll"),
 		filepath.Join("bin", "cygwin1.dll"),
-	} {
+	}
+	if isV2 {
+		reqFiles = append(reqFiles,
+			filepath.Join("lua", "blobs.lua"),
+			filepath.Join("lua", "zapret-lib.lua"),
+			filepath.Join("lua", "zapret-antidpi.lua"),
+		)
+	}
+	for _, reqRel := range reqFiles {
 		if _, err := os.Stat(filepath.Join(stageDir, reqRel)); err != nil {
 			_ = os.RemoveAll(stageDir)
-			return a.GetDashboardState(), fmt.Errorf("в архиве отсутствует обязательный файл %s", reqRel)
+			msg := fmt.Sprintf("в архиве отсутствует обязательный файл %s", reqRel)
+			a.addLog("DPI-Direct: " + msg)
+			return a.GetDashboardState(), errors.New(msg)
 		}
 	}
 	presets, err := core.ParseFlowsealStrategiesDir(stageDir)
 	if err != nil || len(presets) == 0 {
 		_ = os.RemoveAll(stageDir)
-		return a.GetDashboardState(), errors.New("в скачанном архиве не найдены стратегии Flowseal (*.bat)")
+		msg := "в скачанном архиве не найдены стратегии Flowseal (*.bat)"
+		a.addLog("DPI-Direct: " + msg)
+		return a.GetDashboardState(), errors.New(msg)
 	}
 
 	meta := ZapretComponentMeta{
@@ -525,7 +552,7 @@ func (a *NexusApp) InstallOrUpdateZapret() (DashboardState, error) {
 	}
 
 	// Stop active winws before replacing files on Windows (files may be locked while running).
-	_, svcRun := queryWinService(sncServiceName)
+	_, svcRun := a.queryManagedService()
 	snapNow := a.vault.Snapshot()
 	wasEnabled := snapNow.EnsureZapretConfig().Enabled
 	if svcRun {
@@ -576,7 +603,7 @@ func (a *NexusApp) InstallOrUpdateZapret() (DashboardState, error) {
 
 // RemoveZapretComponent disables DPI-Direct, stops WinDivert, and deletes <dataDir>\zapret.
 func (a *NexusApp) RemoveZapretComponent() (DashboardState, error) {
-	if _, svcRun := queryWinService(sncServiceName); svcRun {
+	if _, svcRun := a.queryManagedService(); svcRun {
 		f := false
 		_, _ = ipc.SendControlCommand(ipc.ControlRequest{Cmd: "zapret-toggle", Enabled: &f}, 8*time.Second)
 	}
@@ -609,7 +636,7 @@ func (a *NexusApp) SetZapretEnabled(enabled bool) (DashboardState, error) {
 		return a.GetDashboardState(), err
 	}
 
-	if _, svcRun := queryWinService(sncServiceName); svcRun {
+	if _, svcRun := a.queryManagedService(); svcRun {
 		en := enabled
 		resp, ipcErr := ipc.SendControlCommand(ipc.ControlRequest{Cmd: "zapret-toggle", Enabled: &en}, 10*time.Second)
 		if ipcErr == nil && resp != nil && !resp.OK && resp.Error != "" {
@@ -638,7 +665,7 @@ func (a *NexusApp) SetZapretStrategy(strategyID, customArgs string) (DashboardSt
 		return a.GetDashboardState(), err
 	}
 
-	if _, svcRun := queryWinService(sncServiceName); svcRun && enabled {
+	if _, svcRun := a.queryManagedService(); svcRun && enabled {
 		resp, ipcErr := ipc.SendControlCommand(ipc.ControlRequest{
 			Cmd:        "zapret-apply-strategy",
 			StrategyID: strings.TrimSpace(strategyID),
@@ -684,9 +711,9 @@ func (a *NexusApp) StartZapretProbe(mode string, checkFreeze16KB, stopOnFirstPer
 	if _, ok := a.readZapretMeta(); !ok {
 		return a.GetDashboardState(), errors.New("сначала скачайте компонент Zapret (Flowseal)")
 	}
-	_, svcRun := queryWinService(sncServiceName)
+	_, svcRun := a.queryManagedService()
 	if !svcRun {
-		return a.GetDashboardState(), errors.New("для безопасного подбора стратегий сначала запустите службу SNCNetworkController («Запустить щит и пулы»)")
+		return a.GetDashboardState(), errors.New("для подбора стратегий сначала активируйте защиту в левом меню (работает и в режиме «Только DPI-Direct» без VPN)")
 	}
 	var urls []string
 	for _, u := range testURLs {
@@ -719,7 +746,7 @@ func (a *NexusApp) StartZapretProbe(mode string, checkFreeze16KB, stopOnFirstPer
 
 // CancelZapretProbe cancels an active strategy probe run.
 func (a *NexusApp) CancelZapretProbe() (DashboardState, error) {
-	if _, svcRun := queryWinService(sncServiceName); svcRun {
+	if _, svcRun := a.queryManagedService(); svcRun {
 		_, _ = ipc.SendControlCommand(ipc.ControlRequest{Cmd: "zapret-probe-cancel"}, 5*time.Second)
 	}
 	a.addLog("Подбор стратегий DPI-Direct остановлен пользователем")
@@ -728,7 +755,7 @@ func (a *NexusApp) CancelZapretProbe() (DashboardState, error) {
 
 // GetZapretProbeStatus polls live progress of an active or completed strategy probe.
 func (a *NexusApp) GetZapretProbeStatus() (*ipc.ZapretProbeStatus, error) {
-	_, svcRun := queryWinService(sncServiceName)
+	_, svcRun := a.queryManagedService()
 	if !svcRun {
 		return &ipc.ZapretProbeStatus{}, nil
 	}

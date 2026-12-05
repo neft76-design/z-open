@@ -47,6 +47,8 @@ var (
 	procCallWindowProcW           = u32Mod.NewProc("CallWindowProcW")
 	procRegisterWindowMessageW    = u32Mod.NewProc("RegisterWindowMessageW")
 	procChangeWindowMessageFilter = u32Mod.NewProc("ChangeWindowMessageFilterEx")
+	procShowWindow                = u32Mod.NewProc("ShowWindow")
+	procSetForegroundWindow       = u32Mod.NewProc("SetForegroundWindow")
 	procShellNotifyIconW          = shell32Mod.NewProc("Shell_NotifyIconW")
 )
 
@@ -155,6 +157,16 @@ func (t *TrayManager) Remove() {
 	nid := t.baseNID()
 	_, _, _ = procShellNotifyIconW.Call(trayNimDelete, uintptr(unsafe.Pointer(&nid)))
 	t.trayOn = false
+}
+
+// BringToFront restores the hidden/minimized window and focuses it in the foreground.
+func (t *TrayManager) BringToFront() {
+	if t == nil || t.hwnd == 0 {
+		return
+	}
+	const swRestore = 9
+	_, _, _ = procShowWindow.Call(t.hwnd, swRestore)
+	_, _, _ = procSetForegroundWindow.Call(t.hwnd)
 }
 
 func (t *TrayManager) baseNID() notifyIconDataW {

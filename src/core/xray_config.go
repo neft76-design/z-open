@@ -33,6 +33,7 @@ type RoutingEngineOptions struct {
 	SystemWideDefault bool
 	DirectApps        []string
 	ZapretActive      bool
+	StrictVPN         bool
 }
 
 // BuildXrayConfigWithRouting generates an Xray-core JSON config with optional domain-zone
@@ -292,7 +293,58 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 
 	rules := []any{}
 	var dnsBlock map[string]any
-	if dr != nil && dr.Enabled {
+	if opts.StrictVPN {
+		selfPort := relayPorts[selfID]
+		if selfPort > 0 {
+			inbounds = append(inbounds, map[string]any{
+				"tag":      "relay-in",
+				"listen":   "127.0.0.1",
+				"port":     selfPort,
+				"protocol": "socks",
+				"settings": map[string]any{
+					"auth": "noauth",
+					"udp":  true,
+				},
+			})
+			rules = append(rules, map[string]any{
+				"type":        "field",
+				"inboundTag":  []string{"relay-in"},
+				"outboundTag": "proxy",
+			})
+		}
+		outbounds = append(outbounds, map[string]any{
+			"tag":      "dns-out",
+			"protocol": "dns",
+		})
+		dnsBlock = map[string]any{
+			"servers": []any{
+				map[string]any{
+					"address": "1.1.1.1",
+					"tag":     "dns-proxy",
+				},
+			},
+			"queryStrategy": "UseIPv4",
+		}
+		rules = append(rules,
+			map[string]any{
+				"type":        "field",
+				"inboundTag":  []string{"dns-proxy"},
+				"outboundTag": "proxy",
+			},
+			map[string]any{
+				"type":        "field",
+				"inboundTag":  []string{"tun-in"},
+				"port":        "53",
+				"network":     "udp,tcp",
+				"outboundTag": "dns-out",
+			},
+			map[string]any{
+				"type":        "field",
+				"inboundTag":  []string{"tun-in"},
+				"outboundTag": "proxy",
+			},
+		)
+	} else if dr != nil && dr.Enabled {
 		drCopy := *dr
 		drCopy.NormalizeDefaults()
 

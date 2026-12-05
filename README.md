@@ -2,24 +2,39 @@
 
 **Версия:** `1.0.0`  
 **Автор:** Vivaldi  
-**Репозиторий:** `https://github.com/neft76-design/z-open`  
+**Репозиторий:** https://github.com/neft76-design/z-open  
 **Платформа:** Windows 11 x64
 
-**Z Open** (ядро *Secure Network Controller*) — настольный VPN- и DPI-клиент с жёсткой ядерной изоляцией пулов на базе Windows Filtering Platform (WFP), адаптеров `Wintun`, двухдвижкового транспорта (`Xray-core` + `sing-box`) и параллельного контура `DPI-Direct` на базе `Flowseal/zapret-discord-youtube`.
+**Z Open** — настольный VPN- и DPI-клиент для Windows 11 x64 с ядерной изоляцией маршрутов на базе Windows Filtering Platform (WFP), адаптеров `Wintun`, движков `Xray-core` и `sing-box`, а также параллельным контуром `DPI-Direct` (`Flowseal/zapret-discord-youtube` v1/v2).
 
 ---
 
-## Ключевые возможности
+## Ключевые особенности
 
-- **До 4 одновременных изолированных VPN-пулов (`SNC-Pool1..4-TUN`)** + явный `DIRECT` + параллельный **`DPI-Direct`**.
-- **Системный режим по умолчанию:** при старте Windows весь трафик идёт через `pool1`, тогда как **Белый список РФ** (домены, CDN и 18 десктопных приложений включая MAX, Яндекс, VK, банки, Госуслуги, ЭЦП) выходит напрямую с защищённым Split-DNS (`77.88.8.8` для `DIRECT`, `1.1.1.1` через VPN для остального трафика).
-- **Мультипротокольность и DPAPI:** `VLESS` (`xhttp`/`tcp`/`ws`/`grpc`/`httpupgrade`/`TLS`/`Reality`), `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `TUIC`, `WireGuard`, `AmneziaWG 1.0/2.0`, `SOCKS5`, `HTTP/HTTPS`. Ключи и URI шифруются через Windows DPAPI (`LocalMachine`).
-- **Параллельный контур `DPI-Direct` (Zapret / Flowseal):**
-  - докачивается и обновляется отдельно с официального релиза `Flowseal/zapret-discord-youtube` (включая проверку обновлений);
-  - жёстко привязан к физическому адаптеру (`--wf-iface` + `--ipset-exclude`) и не затрагивает VPN-туннели и Белый список РФ;
-  - готовые встроенные пресеты **YouTube** (26 доменов + клиенты) и **Discord** (24 домена + клиенты + UDP-голос `19294–19344, 50000–50100`); при выключенном `DPI-Direct` безопасно откатывается в VPN `pool1`;
-  - ручной выбор всех стратегий Flowseal и нативный **Быстрый** / **Глубокий** автоподбор поверх работающего VPN (через `IP_UNICAST_IF`) с проверкой `TLS 1.2`, `TLS 1.3` и теста зависания на 16–20 КБ.
-- **Раздел «О программе» и обновление версий Z Open:** проверка новых релизов на GitHub (`neft76-design/z-open`), верификация SHA-256 и установка новой версии с перечнем всех модулей сборки.
+- **Режимы «Авто» и «Экспертный»:** быстрый запуск защиты в один клик с готовыми профилями или полный контроль над пулами, доменами и процессами.
+- **Глобальный VPN + Белый список РФ по умолчанию:** весь трафик системы направляется в `pool1`, а российские сайты и 18 десктопных приложений (MAX, банки, Госуслуги, Яндекс, VK, ЭЦП и др.) идут напрямую в `DIRECT` со Split-DNS (`77.88.8.8` / `1.1.1.1`). Любое приложение можно точечно исключить из Белого списка и перевести в VPN.
+- **До 4 одновременных изолированных VPN-пулов (`pool1..pool4`):** поддержка `VLESS` (XHTTP/Reality/TLS/WS/gRPC), `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `TUIC`, `WireGuard`, `AmneziaWG 1.0/2.0`, `SOCKS5` и `HTTP/HTTPS`.
+- **Параллельный `DPI-Direct` (Flowseal v1 `winws.exe` и v2 `winws2.exe` + Lua):** докачивается отдельно из официальных релизов `Flowseal/zapret-discord-youtube`, работает поверх физического адаптера параллельно с VPN, включает встроенные пресеты **YouTube** и **Discord (+ UDP-голос)** и автоподбор стратегий.
+- **Анимированный Kill-Switch и «Сетевой монитор»:** наглядная индикация статуса защиты и срабатывания блокировки в верхней панели, а также живая карта маршрутов (`Этот ПК → VPN-пулы / DIRECT / DPI-Direct → Конечные точки`).
+- **Безопасность и чистый откат:** шифрование ключей через Windows DPAPI, блокировка утечек IPv6 на уровне WFP и полная деактивация с возвратом Windows в штатный режим.
+
+---
+
+## Пример настройки
+
+Типовой сценарий — **вся система в VPN + российские сервисы напрямую + YouTube/Discord через `DPI-Direct`**:
+
+1. **Добавьте ключ VPN:** вставьте ссылку (`vless://...`, `trojan://...`, `wg://...`) из буфера обмена или импортируйте конфиг — сервер автоматически привяжется к `pool1`.
+2. **Оставьте «Глобальный режим» и «Белый список РФ» включёнными:** браузеры, игры и системные службы пойдут через `pool1`, а российские банки, Госуслуги и MAX останутся в `DIRECT`.
+3. **При необходимости исключите нужное приложение (например, Яндекс Браузер):** в разделе *«Приложения в пулах»* или в списке пресетов переключите его на `pool1` — изменения применяются на лету.
+4. **Настройте `DPI-Direct` (опционально):** откройте вкладку *«DPI-Direct (Zapret)»*, нажмите *«Установить / Обновить Flowseal»*, выберите или подберите стратегию автоподбором и оставьте пресеты **YouTube / Discord** активными.
+5. **Включите защиту и проверьте маршруты:** активируйте общий тумблер, при необходимости включите *Kill-Switch* в настройках и контролируйте живые потоки во вкладке *«Сетевой монитор»*.
+
+---
+
+## Установка и обновления
+
+Скачайте `Z-Open-Setup.exe` и `SHA256SUMS.txt` со страницы [GitHub Releases](https://github.com/neft76-design/z-open/releases/tag/v1.0.0). Встроенная проверка новых релизов и верификация SHA-256 доступны в разделе **«О программе»**.
 
 ---
 
@@ -31,24 +46,22 @@
 | Z Open Core Service & WFP Shield | `snc-service.exe`, `snc-env-guard*.dll` | `v1.0.0` | Vivaldi |
 | Xray-core | `xray.exe` | `v26.11.9` | XTLS Project |
 | sing-box (extended) | `snc-singbox.exe` | `v1.13.11-extended-2.0.2` | SagerNet / shtorm-7 |
-| Wintun L3 Driver | `wintun.dll` | `v0.14.1` | WireGuard LLC (Jason A. Donenfeld) |
-| MinHook | встроен в `snc-env-guard.dll` | `v1.3.3` | Tsuda Kageyu |
-| DPI-Direct (докачиваемый) | `winws.exe` + `WinDivert64.sys` | динамическая (из релиза Flowseal) | Flowseal (`zapret-discord-youtube`), bol-van (`zapret`), basil00 (`WinDivert`) |
+| Wintun L3 Driver | `wintun.dll` | `v0.14.1` | WireGuard LLC |
+| MinHook | встроен в `snc-env-guard*.dll` | `v1.3.3` | Tsuda Kageyu |
+| DPI-Direct (докачиваемый) | `winws2.exe` / `winws.exe` + `WinDivert64.sys` | динамическая | Flowseal, bol-van, basil00 |
 
 ---
 
-## Сборка из исходников (Windows 11 x64)
+## Сборка из исходников
 
-1. Фронтенд:
+1. Сборка фронтенда:
    ```powershell
-   cd src\client\frontend
-   npm install
-   npm run build
+   cd src\client\frontend; npm install; npm run build
    ```
-2. Модульные тесты и статический анализ:
+2. Статический анализ и тесты:
    ```powershell
    foreach ($d in 'src\core','src\ipc','src\drivers\wfp','src\transports\xray','src\service','src\client','src\installer') {
        Push-Location $d; go vet ./...; go test ./...; Pop-Location
    }
    ```
-3. Архитектура, модель угроз, решения и отчёты VM-верификации находятся в [`docs/`](docs/) и [`AGENTS.md`](AGENTS.md). Локальные артефакты сборки и отчёты исключены через [`.gitignore`](.gitignore).
+3. Архитектура, решения и правила работы со стендами описаны в [`docs/`](docs/) и [`AGENTS.md`](AGENTS.md). Локальные артефакты и отчёты исключены через [`.gitignore`](.gitignore).

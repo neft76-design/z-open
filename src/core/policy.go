@@ -36,6 +36,7 @@ type VpnPoolSpec struct {
 	DisplayName    string    `json:"display_name,omitempty"`
 	Color          string    `json:"color,omitempty"`
 	ProtocolHint   string    `json:"protocol_hint,omitempty"`
+	StrictVPN      bool      `json:"strict_vpn,omitempty"`
 	Tun            TunConfig `json:"tun"`
 	Apps           []string  `json:"apps"`
 	Services       []string  `json:"services,omitempty"`
@@ -47,20 +48,28 @@ type VpnPoolSpec struct {
 // PoolPolicy defines primary Pool 1 (strictly isolated via VPN), optional ExtraPools,
 // explicit Direct Pool apps, optional domain-zone routing, and the locked-down Xray/sing-box binaries.
 type PoolPolicy struct {
-	Tun               TunConfig            `json:"tun"`
-	SystemWideDefault bool                 `json:"system_wide_default,omitempty"`
-	Pool1Apps         []string             `json:"pool1_apps"`
-	Pool1Services     []string             `json:"pool1_services"`
+	Tun                        TunConfig               `json:"tun"`
+	SystemWideDefault          bool                    `json:"system_wide_default,omitempty"`
+	SystemWideStrictKillSwitch bool                    `json:"system_wide_strict_kill_switch,omitempty"`
+	DPIDirectOnly              bool                    `json:"dpi_direct_only,omitempty"`
+	Pool1StrictVPN             bool                    `json:"pool1_strict_vpn,omitempty"`
+	Pool1Apps                  []string                `json:"pool1_apps"`
+	Pool1Services     []string                `json:"pool1_services"`
 	Pool2Apps         []string                `json:"pool2_explicit_apps,omitempty"`
 	ExtraPools        []VpnPoolSpec           `json:"extra_pools,omitempty"`
 	DomainRouting     *DomainRoutingConfig    `json:"domain_routing,omitempty"`
 	DynamicAppPreset  *DynamicAppPresetConfig `json:"dynamic_app_preset,omitempty"`
 	Zapret            *ZapretPolicyConfig     `json:"zapret,omitempty"`
 	XrayExePath       string                  `json:"xray_exe_path"`
-	SingBoxExePath    string               `json:"singbox_exe_path,omitempty"`
-	VpnServerIPs      []string             `json:"vpn_server_ips"`
-	VpnServerPort     uint16               `json:"vpn_server_port"`
-	BlockIPv6ForPool  bool                 `json:"block_ipv6_for_pool1"`
+	SingBoxExePath    string                  `json:"singbox_exe_path,omitempty"`
+	VpnServerIPs      []string                `json:"vpn_server_ips"`
+	VpnServerPort     uint16                  `json:"vpn_server_port"`
+	BlockIPv6ForPool  bool                    `json:"block_ipv6_for_pool1"`
+}
+
+// IsDPIDirectOnly reports whether the controller runs solely in standalone DPI-Direct mode without VPN pools.
+func (p *PoolPolicy) IsDPIDirectOnly() bool {
+	return p != nil && p.DPIDirectOnly
 }
 
 // HasActiveDomainRouting reports whether domain-zone/site-exception routing is enabled.
@@ -119,13 +128,15 @@ func DefaultTunConfig() TunConfig {
 }
 
 // AllVpnPools returns the ordered slice of configured VPN pools starting with primary "pool1".
+// When DPIDirectOnly is true, no VPN pools are active.
 func (p *PoolPolicy) AllVpnPools() []VpnPoolSpec {
-	if p == nil {
+	if p == nil || p.DPIDirectOnly {
 		return nil
 	}
 	out := make([]VpnPoolSpec, 0, 1+len(p.ExtraPools))
 	out = append(out, VpnPoolSpec{
 		ID:            "pool1",
+		StrictVPN:     p.Pool1StrictVPN,
 		Tun:           p.Tun,
 		Apps:          p.Pool1Apps,
 		Services:      p.Pool1Services,
@@ -146,10 +157,38 @@ func (p *PoolPolicy) AllVpnPools() []VpnPoolSpec {
 	return out
 }
 
+// AllVpnPoolsStrict reports whether at least one VPN pool exists and every VPN pool disables DIRECT/DPI-Direct.
+func (p *PoolPolicy) AllVpnPoolsStrict() bool {
+	pools := p.AllVpnPools()
+	if len(pools) == 0 {
+		return false
+	}
+	for _, vp := range pools {
+		if !vp.StrictVPN {
+			return false
+		}
+	}
+	return true
+}
+
 // Validate checks paths, IP/CIDR formats, cross-pool uniqueness, and fail-closed invariants.
 func (p *PoolPolicy) Validate() error {
 	if p == nil {
 		return errors.New("nil policy")
+	}
+	if p.DPIDirectOnly {
+		if p.Zapret == nil || !p.Zapret.Enabled {
+			return errors.New("dpi_direct_only policy requires zapret.enabled=true")
+		}
+		if strings.TrimSpace(p.Zapret.InstallDir) == "" {
+			return errors.New("dpi_direct_only policy requires zapret.install_dir")
+		}
+		for _, app := range p.Zapret.Apps {
+			if err := validateWindowsExePath(app); err != nil {
+				return fmt.Errorf("invalid zapret.apps entry %q: %w", app, err)
+			}
+		}
+		return nil
 	}
 	if err := validateWindowsExePath(p.XrayExePath); err != nil {
 		return fmt.Errorf("invalid xray_exe_path: %w", err)

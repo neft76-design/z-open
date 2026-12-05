@@ -48,3 +48,147 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(34, 211, 238, 0.55);
 }
+
+@keyframes shieldRadar {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  70% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@keyframes shieldSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes shieldBreathe {
+  0%, 100% {
+    box-shadow: 0 0 18px rgba(16, 185, 129, 0.34), inset 0 0 12px rgba(34, 211, 238, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 28px rgba(34, 211, 238, 0.52), inset 0 0 16px rgba(16, 185, 129, 0.35);
+  }
+}
+
+.shield-radar-ring {
+  animation: shieldRadar 2.4s cubic-bezier(0.2, 0.75, 0.35, 1) infinite;
+}
+
+.shield-radar-ring-delay {
+  animation: shieldRadar 2.4s cubic-bezier(0.2, 0.75, 0.35, 1) 1.2s infinite;
+}
+
+.shield-spin-ring {
+  animation: shieldSpin 1.15s linear infinite;
+}
+
+.shield-active-orb {
+  animation: shieldBreathe 2.8s ease-in-out infinite;
+}
+
+@keyframes ksPulseWave {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.78;
+  }
+  70% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+}
+
+@keyframes ksScanline {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes ksBannerGlow {
+  0%, 100% {
+    box-shadow: 0 6px 26px rgba(244, 63, 94, 0.22), inset 0 1px 0 rgba(251, 113, 133, 0.35);
+  }
+  50% {
+    box-shadow: 0 8px 34px rgba(244, 63, 94, 0.42), inset 0 1px 0 rgba(251, 113, 133, 0.55);
+  }
+}
+
+@keyframes routeFlow {
+  0% {
+    stroke-dashoffset: 36;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes routeErrorPulse {
+  0%, 100% {
+    opacity: 0.48;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.ks-pulse-wave {
+  animation: ksPulseWave 1.6s cubic-bezier(0.2, 0.75, 0.35, 1) infinite;
+}
+
+.ks-scanline {
+  animation: ksScanline 2.6s linear infinite;
+}
+
+.ks-banner-glow {
+  animation: ksBannerGlow 2.2s ease-in-out infinite;
+}
+
+.route-flow-fast {
+  animation: routeFlow 0.75s linear infinite;
+}
+
+.route-flow-normal {
+  animation: routeFlow 1.45s linear infinite;
+}
+
+.route-flow-slow {
+  animation: routeFlow 2.6s linear infinite;
+}
+
+.route-error-pulse {
+  animation: routeErrorPulse 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shield-radar-ring,
+  .shield-radar-ring-delay,
+  .shield-spin-ring,
+  .shield-active-orb,
+  .ks-pulse-wave,
+  .ks-scanline,
+  .ks-banner-glow,
+  .route-flow-fast,
+  .route-flow-normal,
+  .route-flow-slow,
+  .route-error-pulse {
+    animation: none;
+  }
+}

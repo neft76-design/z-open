@@ -233,7 +233,46 @@ func BuildSingBoxConfigWithOptions(tun TunConfig, serverAddr string, outbound *V
 		hasDirectOut = true
 	}
 
-	if dr != nil && dr.Enabled {
+	if opts.StrictVPN {
+		selfPort := relayPorts[selfID]
+		if selfPort > 0 {
+			inbounds = append(inbounds, map[string]any{
+				"type":        "socks",
+				"tag":         "relay-in",
+				"listen":      "127.0.0.1",
+				"listen_port": selfPort,
+			})
+			rules = append(rules, map[string]any{
+				"inbound":  []string{"relay-in"},
+				"outbound": "proxy",
+			})
+		}
+		rules = append(rules, map[string]any{
+			"action": "sniff",
+		})
+		dnsBlock = map[string]any{
+			"servers": []any{
+				map[string]any{
+					"type":   "udp",
+					"tag":    "dns-proxy",
+					"server": "1.1.1.1",
+					"detour": "proxy",
+				},
+			},
+			"final": "dns-proxy",
+		}
+		rules = append(rules,
+			map[string]any{
+				"inbound":  []string{"tun-in"},
+				"protocol": "dns",
+				"action":   "hijack-dns",
+			},
+			map[string]any{
+				"inbound":  []string{"tun-in"},
+				"outbound": "proxy",
+			},
+		)
+	} else if dr != nil && dr.Enabled {
 		drCopy := *dr
 		drCopy.NormalizeDefaults()
 

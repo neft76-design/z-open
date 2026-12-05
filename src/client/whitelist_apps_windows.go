@@ -12,12 +12,13 @@ import (
 // WhitelistAppPresetDef describes one built-in Russian desktop application covered by
 // the unified "Приложения Белого списка РФ" preset.
 type WhitelistAppPresetDef struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Category     string   `json:"category"` // messenger | ecosystem | work | game | media
-	ExeNames     []string `json:"exe_names"`
-	PathContains []string `json:"path_contains,omitempty"`
-	KnownPaths   []string `json:"known_paths,omitempty"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Category       string   `json:"category"` // messenger | ecosystem | work | game | media
+	ExeNames       []string `json:"exe_names"`
+	HelperExeNames []string `json:"helper_exe_names,omitempty"`
+	PathContains   []string `json:"path_contains,omitempty"`
+	KnownPaths     []string `json:"known_paths,omitempty"`
 }
 
 // WhitelistAppView is exposed to the React UI so the user sees the entire unified preset,
@@ -114,11 +115,12 @@ func BuiltInWhitelistAppDefs() []WhitelistAppPresetDef {
 			},
 		},
 		{
-			ID:           "ru-app-yandex-browser",
-			Name:         "Яндекс Браузер",
-			Category:     "ecosystem",
-			ExeNames:     []string{"browser.exe"},
-			PathContains: []string{"yandex"},
+			ID:             "ru-app-yandex-browser",
+			Name:           "Яндекс Браузер",
+			Category:       "ecosystem",
+			ExeNames:       []string{"browser.exe"},
+			HelperExeNames: []string{"service_update.exe", "yandex.exe"},
+			PathContains:   []string{"yandex"},
 			KnownPaths: []string{
 				joinIf(localApp, `Yandex\YandexBrowser\Application\browser.exe`),
 				joinIf(progFiles86, `Yandex\YandexBrowser\Application\browser.exe`),
@@ -248,7 +250,7 @@ func BuiltInWhitelistAppDefs() []WhitelistAppPresetDef {
 	}
 }
 
-func matchesWhitelistAppDef(def WhitelistAppPresetDef, exePath string) bool {
+func matchesWhitelistAppNameList(names []string, pathContains []string, exePath string) bool {
 	clean := filepath.Clean(strings.TrimSpace(exePath))
 	if clean == "" {
 		return false
@@ -256,7 +258,7 @@ func matchesWhitelistAppDef(def WhitelistAppPresetDef, exePath string) bool {
 	lowPath := strings.ToLower(clean)
 	lowBase := strings.ToLower(filepath.Base(clean))
 	nameMatch := false
-	for _, n := range def.ExeNames {
+	for _, n := range names {
 		if lowBase == strings.ToLower(strings.TrimSpace(n)) {
 			nameMatch = true
 			break
@@ -265,13 +267,27 @@ func matchesWhitelistAppDef(def WhitelistAppPresetDef, exePath string) bool {
 	if !nameMatch {
 		return false
 	}
-	if len(def.PathContains) == 0 {
+	if len(pathContains) == 0 {
 		return true
 	}
-	for _, sub := range def.PathContains {
+	for _, sub := range pathContains {
 		if strings.Contains(lowPath, strings.ToLower(sub)) {
 			return true
 		}
+	}
+	return false
+}
+
+func matchesWhitelistAppDef(def WhitelistAppPresetDef, exePath string) bool {
+	return matchesWhitelistAppNameList(def.ExeNames, def.PathContains, exePath)
+}
+
+func matchesWhitelistAppDefOrHelper(def WhitelistAppPresetDef, exePath string) bool {
+	if matchesWhitelistAppNameList(def.ExeNames, def.PathContains, exePath) {
+		return true
+	}
+	if len(def.HelperExeNames) > 0 && matchesWhitelistAppNameList(def.HelperExeNames, def.PathContains, exePath) {
+		return true
 	}
 	return false
 }

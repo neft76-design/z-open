@@ -286,38 +286,37 @@ func (p *SharedStatePublisher) PublishPidPoolConfig(pid uint32, mode uint32, poo
 	return nil
 }
 
-// RemovePidConfig closes and unmaps SNC_PidCfg_<pid> when a tracked process exits.
+// RemovePidConfig tombstones and closes SNC_PidCfg_<pid> when a tracked process exits.
 func (p *SharedStatePublisher) RemovePidConfig(pid uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if reg, ok := p.pidRegions[pid]; ok {
+		writeShmConfig(reg.view, SncLiveConfig{})
 		closeShmRegion(reg)
 		delete(p.pidRegions, pid)
 	}
 }
 
-// ClearLiveState resets live generation across all pool regions and closes all per-PID configs.
+// ClearLiveState writes Magic=0 tombstones across all live/pool/per-PID regions and closes per-PID mappings
+// so already-injected DLLs immediately transition out of stale Pool modes when the service stops or reloads.
 func (p *SharedStatePublisher) ClearLiveState() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	zero := SncLiveConfig{}
 	for pid, reg := range p.pidRegions {
+		writeShmConfig(reg.view, zero)
 		closeShmRegion(reg)
 		delete(p.pidRegions, pid)
 	}
 	p.generation++
-	zero := SncLiveConfig{
-		Magic:      sncShmMagic,
-		Version:    sncShmVersion,
-		Generation: p.generation,
-	}
 	for i := range p.poolRegions {
-		p.poolConfigs[i] = SncLiveConfig{}
+		p.poolConfigs[i] = zero
 		if p.poolRegions[i] != nil {
 			writeShmConfig(p.poolRegions[i].view, zero)
 		}
 	}
-	p.currentLive = SncLiveConfig{}
+	p.currentLive = zero
 	if p.live != nil {
 		writeShmConfig(p.live.view, zero)
 	}

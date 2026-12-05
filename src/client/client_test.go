@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/vital/snc/core"
+	"github.com/vital/snc/drivers/wfp"
 )
 
 func TestVaultImportBuildPolicyAndAppAssignment(t *testing.T) {
@@ -74,14 +75,14 @@ func TestVaultImportBuildPolicyAndAppAssignment(t *testing.T) {
 
 func TestIsManagedTransportExe(t *testing.T) {
 	dataDir := `C:\ProgramData\SNC-Client`
-	binDir := `C:\Tools\SNC-Nexus`
+	binDir := `C:\Tools\Z-Open`
 	cases := []struct {
 		path string
 		want bool
 	}{
 		{`C:\ProgramData\SNC-Client\xray.exe`, true},
 		{`c:\programdata\snc-client\snc-singbox.exe`, true},
-		{`C:\Tools\SNC-Nexus\XRAY.EXE`, true},
+		{`C:\Tools\Z-Open\XRAY.EXE`, true},
 		{`C:\ProgramData\SNC-Client\snc-service.exe`, false},
 		{`C:\Other\VPN\xray.exe`, false},
 		{`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, false},
@@ -424,9 +425,162 @@ func TestWhitelistAppsPresetAndPointOverrides(t *testing.T) {
 		t.Fatalf("after ResetWhitelistAppOverrides, want 4 active apps in pool1, got %v", activePaths)
 	}
 
-	// Verify embedded SNC Nexus icon resource ID 1 loads from rsrc_windows_amd64.syso.
+	// Verify embedded Z Open icon resource ID 1 loads from rsrc_windows_amd64.syso.
 	hInst, _, _ := procGetModuleHandleTray.Call(0)
 	if hIcon, _, _ := procLoadImageW.Call(hInst, 1, trayImageIcon, 32, 32, trayLrShared); hIcon == 0 {
 		t.Errorf("embedded RT_GROUP_ICON resource ID 1 failed to load in snc-client")
+	}
+
+	// Assigning Yandex Browser (and helper service_update.exe) manually to pool1 auto-excludes ru-app-yandex-browser
+	// and leaves zero overlap with Pool2Apps; returning ru-app-yandex-browser via SetWhitelistAppExcluded(..., false)
+	// clears BOTH browser.exe and service_update.exe from pool1.Apps and restores Yandex Browser into DIRECT Pool2Apps.
+	_, err = app.SetWhitelistTarget("direct")
+	if err != nil {
+		t.Fatalf("SetWhitelistTarget(direct) failed: %v", err)
+	}
+	ybPath := `C:\Users\Tester\AppData\Local\Yandex\YandexBrowser\Application\browser.exe`
+	ybHelperPath := `C:\Program Files (x86)\Yandex\YandexBrowser\26.11.1.1152\service_update.exe`
+	st, err = app.AssignAppToPool(ybPath, "pool1")
+	if err != nil {
+		t.Fatalf("AssignAppToPool(yb, pool1) failed: %v", err)
+	}
+	st, err = app.AssignAppToPool(ybHelperPath, "pool1")
+	if err != nil {
+		t.Fatalf("AssignAppToPool(service_update.exe, pool1) failed: %v", err)
+	}
+	// Use a fresh temp dir so non-elevated test runs don't collide with the existing 0600/Admin-ACL pool1.dpapi created above.
+	app.dataDir = t.TempDir()
+	pol2, _, err := app.buildPolicyAndSecrets()
+	if err != nil {
+		t.Fatalf("buildPolicyAndSecrets after manual Yandex assign failed: %v", err)
+	}
+	hasExclYB := false
+	for _, ex := range pol2.DynamicAppPreset.ExcludedIDs {
+		if ex == "ru-app-yandex-browser" {
+			hasExclYB = true
+		}
+	}
+	if !hasExclYB {
+		t.Fatalf("expected ru-app-yandex-browser in ExcludedIDs after manual pool1 assign, got %+v", pol2.DynamicAppPreset.ExcludedIDs)
+	}
+	for _, d := range pol2.Pool2Apps {
+		if strings.EqualFold(d, ybPath) {
+			t.Fatalf("Yandex Browser leaked into Pool2Apps despite manual pool1 assign: %+v", pol2.Pool2Apps)
+		}
+	}
+	foundInP1 := false
+	for _, a := range pol2.Pool1Apps {
+		if strings.EqualFold(a, ybPath) {
+			foundInP1 = true
+		}
+	}
+	if !foundInP1 {
+		t.Fatalf("expected Yandex Browser in Pool1Apps, got %+v", pol2.Pool1Apps)
+	}
+
+	// Return Yandex Browser to White List preset -> clears BOTH browser.exe and service_update.exe from pool1.Apps.
+	st, err = app.SetWhitelistAppExcluded("ru-app-yandex-browser", false)
+	if err != nil {
+		t.Fatalf("SetWhitelistAppExcluded(ru-app-yandex-browser, false) failed: %v", err)
+	}
+	app.dataDir = t.TempDir()
+	pol3, _, err := app.buildPolicyAndSecrets()
+	if err != nil {
+		t.Fatalf("buildPolicyAndSecrets after returning Yandex Browser failed: %v", err)
+	}
+	for _, a := range pol3.Pool1Apps {
+		if strings.EqualFold(a, ybPath) || strings.EqualFold(a, ybHelperPath) {
+			t.Fatalf("expected browser.exe and service_update.exe cleared from Pool1Apps after returning to White List, got %+v", pol3.Pool1Apps)
+		}
+	}
+	// Make detected map match ybPath for checking Pool2Apps restoration.
+	app.wlMu.Lock()
+	app.wlDetected["ru-app-yandex-browser"] = ybPath
+	app.wlMu.Unlock()
+	app.dataDir = t.TempDir()
+	pol3b, _, err := app.buildPolicyAndSecrets()
+	if err != nil {
+		t.Fatalf("buildPolicyAndSecrets(pol3b) failed: %v", err)
+	}
+	restoredDirect := false
+	for _, d := range pol3b.Pool2Apps {
+		if strings.EqualFold(d, ybPath) {
+			restoredDirect = true
+		}
+	}
+	if !restoredDirect {
+		t.Fatalf("expected Yandex Browser restored to Pool2Apps DIRECT after SetWhitelistAppExcluded(false), got %+v", pol3b.Pool2Apps)
+	}
+
+	// Exclude Yandex Browser from White List -> removed from Pool2Apps and Pool1Apps remains clean.
+	st, err = app.SetWhitelistAppExcluded("ru-app-yandex-browser", true)
+	if err != nil {
+		t.Fatalf("SetWhitelistAppExcluded(ru-app-yandex-browser, true) failed: %v", err)
+	}
+	app.dataDir = t.TempDir()
+	pol4, _, err := app.buildPolicyAndSecrets()
+	if err != nil {
+		t.Fatalf("buildPolicyAndSecrets after excluding Yandex Browser failed: %v", err)
+	}
+	for _, d := range pol4.Pool2Apps {
+		if strings.EqualFold(d, ybPath) {
+			t.Fatalf("excluded Yandex Browser must not remain in Pool2Apps: %+v", pol4.Pool2Apps)
+		}
+	}
+	for _, a := range pol4.Pool1Apps {
+		if strings.EqualFold(a, ybPath) || strings.EqualFold(a, ybHelperPath) {
+			t.Fatalf("expected Pool1Apps clean after preset exclusion, got %+v", pol4.Pool1Apps)
+		}
+	}
+	_ = st
+}
+
+func TestEvaluateKillSwitchState(t *testing.T) {
+	// 1. No static WFP barriers -> off
+	ksOff := evaluateKillSwitchState(true, true, true, false, false, &wfp.BarrierStatus{}, nil)
+	if ksOff.Mode != "off" || ksOff.Scope != "none" || ksOff.Active || ksOff.Triggered {
+		t.Fatalf("expected kill_switch off, got %+v", ksOff)
+	}
+
+	// 2. Armed in pool_fail_closed mode when service is running and all pools are UP
+	poolsUp := []PoolView{
+		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: true},
+		{PoolSpecState: PoolSpecState{ID: "pool2"}, Up: true},
+	}
+	vbActive := &wfp.BarrierStatus{BootTimeFilters: 18, PersistentFilters: 22, TunnelFilters: 16}
+	ksArmedPool := evaluateKillSwitchState(true, false, true, false, true, vbActive, poolsUp)
+	if ksArmedPool.Mode != "armed" || ksArmedPool.Scope != "pool_fail_closed" || !ksArmedPool.Active || ksArmedPool.Triggered {
+		t.Fatalf("expected pool_fail_closed armed, got %+v", ksArmedPool)
+	}
+
+	// 3. Armed in strict_global mode when all pools UP
+	ksArmedStrict := evaluateKillSwitchState(true, true, true, false, true, vbActive, poolsUp)
+	if ksArmedStrict.Mode != "armed" || ksArmedStrict.Scope != "strict_global" || !ksArmedStrict.Active || ksArmedStrict.Triggered {
+		t.Fatalf("expected strict_global armed, got %+v", ksArmedStrict)
+	}
+
+	// 4. Triggered when service stopped while static WFP barriers remain active
+	ksStopped := evaluateKillSwitchState(true, true, true, false, false, vbActive, poolsUp)
+	if ksStopped.Mode != "triggered" || !ksStopped.Triggered || ksStopped.Scope != "strict_global" || len(ksStopped.BlockedPools) != 2 {
+		t.Fatalf("expected triggered when service stopped, got %+v", ksStopped)
+	}
+
+	// 5. Triggered strict_global when pool1 is down
+	poolsP1Down := []PoolView{
+		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: false},
+	}
+	ksP1Down := evaluateKillSwitchState(true, true, true, false, true, &wfp.BarrierStatus{BootTimeFilters: 18, PersistentFilters: 22, TunnelFilters: 0}, poolsP1Down)
+	if ksP1Down.Mode != "triggered" || !ksP1Down.Triggered || len(ksP1Down.BlockedPools) != 1 || ksP1Down.BlockedPools[0] != "pool1" {
+		t.Fatalf("expected triggered when pool1 down in strict_global, got %+v", ksP1Down)
+	}
+
+	// 6. Triggered pool_fail_closed when pool2 is paused/down while pool1 is up
+	poolsP2Down := []PoolView{
+		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: true},
+		{PoolSpecState: PoolSpecState{ID: "pool2"}, Up: false, Paused: true},
+	}
+	ksP2Down := evaluateKillSwitchState(true, false, true, false, true, vbActive, poolsP2Down)
+	if ksP2Down.Mode != "triggered" || !ksP2Down.Triggered || len(ksP2Down.BlockedPools) != 1 || ksP2Down.BlockedPools[0] != "pool2" {
+		t.Fatalf("expected triggered for down pool2, got %+v", ksP2Down)
 	}
 }

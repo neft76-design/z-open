@@ -11,7 +11,8 @@ function basename(p) {
   return parts[parts.length - 1] || p
 }
 
-export default function ZapretPanel({ state, runAction, notify, refreshState, busyAction }) {
+export default function ZapretPanel({ state, runAction, notify, refreshState, busyAction, uiMode = 'expert' }) {
+  const isAuto = uiMode === 'auto'
   const z = state?.zapret || {}
   const strategies = z.strategies || []
   const upd = z.update || {}
@@ -41,6 +42,12 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
       setUseCustomArgs(true)
     }
   }, [z.custom_args])
+
+  useEffect(() => {
+    if (!upd.checked && !z.downloading) {
+      api.checkZapretUpdate().then(() => refreshState()).catch(() => {})
+    }
+  }, [])
 
   const quickCount = strategies.filter((s) => s.quick_tier).length || Math.min(6, strategies.length)
   const visibleStrategies = strategies.filter((s) => {
@@ -83,24 +90,33 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
     })
 
   const handleApplyManual = () => {
-    const strat = useCustomArgs ? '' : (selectedStrategy || (strategies[0]?.id || ''))
-    const raw = useCustomArgs ? customArgs : ''
+    const useCustom = !isAuto && useCustomArgs
+    const strat = useCustom ? '' : (selectedStrategy || (strategies[0]?.id || ''))
+    const raw = useCustom ? customArgs : ''
     return runAction('Применение стратегии...', () => api.setZapretStrategy(strat, raw)).then((res) => {
-      if (res) notify('Стратегия DPI-Direct применена')
+      if (res) {
+        if (!useCustom) setUseCustomArgs(false)
+        notify('Стратегия DPI-Direct применена')
+      }
     })
   }
 
   const handleStartProbe = (mode) => {
-    const urls = parseTestURLs()
-    const strat = useCustomArgs ? '' : (selectedStrategy || z.strategy_id || '')
-    const raw = useCustomArgs ? customArgs : ''
-    api.setZapretOptions(checkFreeze16KB, false, urls).catch(() => {})
+    const urls = isAuto ? (z.probe_test_urls || []) : parseTestURLs()
+    const freezeCheck = isAuto ? (z.check_freeze_16kb ?? true) : checkFreeze16KB
+    const stopPerfect = isAuto ? false : stopOnFirstPerfect
+    const useCustom = !isAuto && useCustomArgs
+    const strat = useCustom ? '' : (selectedStrategy || z.strategy_id || '')
+    const raw = useCustom ? customArgs : ''
+    if (!isAuto) {
+      api.setZapretOptions(freezeCheck, false, urls).catch(() => {})
+    }
     return runAction('Запуск подбора стратегий...', () =>
-      api.startZapretProbe(mode, checkFreeze16KB, stopOnFirstPerfect, urls, strat, raw)
+      api.startZapretProbe(mode, freezeCheck, stopPerfect, urls, strat, raw)
     ).then((res) => {
       if (res) {
         const label = mode === 'deep' ? 'Глубокий подбор' : mode === 'current' ? 'Проверка текущей стратегии' : 'Быстрый подбор'
-        notify(`${label} запущен через физический канал (VPN не прерывается)`)
+        notify(`${label} запущен через физический канал`)
       }
     })
   }
@@ -139,10 +155,12 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
         <div>
           <h2 className="text-xl font-semibold text-white flex items-center gap-2">
             <Zap className="w-5 h-5 text-amber-400" />
-            DPI-Direct (Параллельный директ с Zapret)
+            {isAuto ? 'DPI-Direct (Обход блокировок без VPN / с VPN)' : 'DPI-Direct (Параллельный директ с Zapret)'}
           </h2>
           <p className="text-xs text-slate-400">
-            Изолированный прямой контур на базе <span className="font-mono text-amber-300">Flowseal/zapret-discord-youtube</span> с жёсткой привязкой к физическому адаптеру (<span className="font-mono">--wf-iface</span>) — не затрагивает VPN-пулы и Белый список РФ.
+            {isAuto
+              ? 'Ускорение и прямой доступ для YouTube и Discord без снижения скорости. Работает как вместе с VPN, так и полностью автономно без VPN.'
+              : <>Изолированный прямой контур на базе <span className="font-mono text-amber-300">Flowseal/zapret-discord-youtube</span> с жёсткой привязкой к физическому адаптеру (<span className="font-mono">--wf-iface</span>) — работает совместно с VPN или без VPN.</>}
           </p>
         </div>
 
@@ -200,6 +218,13 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
         </div>
       )}
 
+      {/* Update Error Banner when installed */}
+      {z.installed && upd.error && !upd.update_available && (
+        <div className="rounded-xl px-4 py-2.5 bg-rose-950/40 border border-rose-500/40 text-xs font-mono text-rose-200">
+          Ошибка проверки обновлений Flowseal: {upd.error}
+        </div>
+      )}
+
       {/* Component Installation / Status Card */}
       {!z.installed ? (
         <div className="glass-card rounded-2xl p-6 border border-amber-400/35 space-y-4">
@@ -214,6 +239,11 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
               {upd.latest_version && (
                 <div className="text-[11px] font-mono text-cyan-300">
                   Последний релиз на GitHub: {upd.latest_version} ({upd.asset_name || 'zip'})
+                </div>
+              )}
+              {upd.error && (
+                <div className="text-[11px] font-mono text-rose-300">
+                  Ошибка проверки GitHub: {upd.error}
                 </div>
               )}
               {z.downloading && (
@@ -246,7 +276,9 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
                     ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
                     : 'bg-slate-800 text-slate-400 border-slate-700'
               }`}>
-                {rt?.running ? `WINWS ACTIVE (PID ${rt.winws_pid})` : z.enabled ? 'ОЖИДАНИЕ ЗАПУСКА СЛУЖБЫ' : 'ОСТАНОВЛЕН'}
+                {isAuto
+                  ? (rt?.running ? 'DPI-DIRECT АКТИВЕН' : z.enabled ? 'ОЖИДАЕТ АКТИВАЦИИ В МЕНЮ' : 'ОСТАНОВЛЕН')
+                  : (rt?.running ? `WINWS ACTIVE (PID ${rt.winws_pid})` : z.enabled ? 'ОЖИДАНИЕ ЗАПУСКА СЛУЖБЫ' : 'ОСТАНОВЛЕН')}
               </span>
               <span className="font-mono text-slate-300">
                 Flowseal <span className="text-amber-300 font-semibold">{z.installed_version || 'установлен'}</span>
@@ -254,7 +286,7 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
               <span className="font-mono text-slate-400">
                 Стратегий: <span className="text-slate-200">{strategies.length}</span>
               </span>
-              {rt && (
+              {!isAuto && rt && (
                 <>
                   <span className="font-mono text-slate-400">
                     WinDivert: <span className={rt.windivert_state === 'RUNNING' ? 'text-emerald-300' : 'text-slate-300'}>{rt.windivert_state}</span>
@@ -279,16 +311,18 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> {rt.last_error}
                 </span>
               )}
-              <button
-                type="button"
-                disabled={!!busyAction || z.downloading}
-                onClick={() => runAction('Удаление Zapret...', () => api.removeZapretComponent()).then((res) => {
-                  if (res) notify('Компонент Zapret удалён')
-                })}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/60 border border-slate-800 hover:border-rose-500/40 text-[11px] text-slate-400 hover:text-rose-200 flex items-center gap-1"
-              >
-                <Trash2 className="w-3 h-3" /> Удалить компонент
-              </button>
+              {!isAuto && (
+                <button
+                  type="button"
+                  disabled={!!busyAction || z.downloading}
+                  onClick={() => runAction('Удаление Zapret...', () => api.removeZapretComponent()).then((res) => {
+                    if (res) notify('Компонент Zapret удалён')
+                  })}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-950/60 border border-slate-800 hover:border-rose-500/40 text-[11px] text-slate-400 hover:text-rose-200 flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" /> Удалить компонент
+                </button>
+              )}
             </div>
           </div>
 
@@ -300,24 +334,30 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
                 <div>
                   <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                     <Sliders className="w-4 h-4 text-cyan-400" />
-                    Ручной выбор стратегии
+                    Выбор стратегии
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Переключает только <span className="font-mono">winws.exe</span> (~1 сек), не обрывая VPN-туннели.
+                    Переключается за ~1 сек, не прерывая текущие подключения.
                   </p>
                 </div>
-                <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={useCustomArgs}
-                    onChange={(e) => setUseCustomArgs(e.target.checked)}
-                    className="rounded border-slate-700 bg-slate-900 accent-amber-400"
-                  />
-                  Свои флаги
-                </label>
+                {!isAuto ? (
+                  <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={useCustomArgs}
+                      onChange={(e) => setUseCustomArgs(e.target.checked)}
+                      className="rounded border-slate-700 bg-slate-900 accent-amber-400"
+                    />
+                    Свои флаги
+                  </label>
+                ) : z.custom_args ? (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-violet-500/15 border border-violet-400/35 text-violet-200">
+                    Активны тонкие флаги (Эксперт)
+                  </span>
+                ) : null}
               </div>
 
-              {!useCustomArgs ? (
+              {(isAuto || !useCustomArgs) ? (
                 <>
                   <div className="relative">
                     <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
@@ -410,41 +450,45 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
                   Автоподбор и рекомендация стратегии
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Тестирует стратегии напрямую через физический адаптер (<span className="font-mono">IP_UNICAST_IF</span>) — работает поверх включённого VPN, проверяет TLS 1.2, TLS 1.3 и обрыв на 16–20 КБ.
+                  {isAuto
+                    ? 'Автоматически проверяет стратегии на вашем провайдере (включая TLS 1.3 и зависания на 16–20 КБ) и рекомендует лучшую.'
+                    : <>Тестирует стратегии напрямую через физический адаптер (<span className="font-mono">IP_UNICAST_IF</span>) — работает поверх включённого VPN, проверяет TLS 1.2, TLS 1.3 и обрыв на 16–20 КБ.</>}
                 </p>
               </div>
 
-              <div className="space-y-2">
-                <label className="text-[11px] text-slate-300 block">
-                  Цели проверки (если оставить пустым — используются домены, добавленные в пул DPI-Direct):
-                </label>
-                <input
-                  value={probeUrlsText}
-                  onChange={(e) => setProbeUrlsText(e.target.value)}
-                  placeholder="Например: youtube.com, youtu.be (или оставьте пустым для доменов пула)"
-                  className="w-full rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-1.5 text-xs font-mono outline-none focus:border-amber-400"
-                />
-                <div className="flex flex-wrap gap-4 pt-1 text-xs text-slate-300">
-                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={checkFreeze16KB}
-                      onChange={(e) => setCheckFreeze16KB(e.target.checked)}
-                      className="rounded border-slate-700 bg-slate-900 accent-amber-400"
-                    />
-                    Проверять зависание 16–20 КБ
+              {!isAuto && (
+                <div className="space-y-2">
+                  <label className="text-[11px] text-slate-300 block">
+                    Цели проверки (если оставить пустым — используются домены, добавленные в пул DPI-Direct):
                   </label>
-                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={stopOnFirstPerfect}
-                      onChange={(e) => setStopOnFirstPerfect(e.target.checked)}
-                      className="rounded border-slate-700 bg-slate-900 accent-amber-400"
-                    />
-                    Остановиться на первой идеальной
-                  </label>
+                  <input
+                    value={probeUrlsText}
+                    onChange={(e) => setProbeUrlsText(e.target.value)}
+                    placeholder="Например: youtube.com, youtu.be (или оставьте пустым для доменов пула)"
+                    className="w-full rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-1.5 text-xs font-mono outline-none focus:border-amber-400"
+                  />
+                  <div className="flex flex-wrap gap-4 pt-1 text-xs text-slate-300">
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={checkFreeze16KB}
+                        onChange={(e) => setCheckFreeze16KB(e.target.checked)}
+                        className="rounded border-slate-700 bg-slate-900 accent-amber-400"
+                      />
+                      Проверять зависание 16–20 КБ
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={stopOnFirstPerfect}
+                        onChange={(e) => setStopOnFirstPerfect(e.target.checked)}
+                        className="rounded border-slate-700 bg-slate-900 accent-amber-400"
+                      />
+                      Остановиться на первой идеальной
+                    </label>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2">
                 {!probe?.running ? (
@@ -573,7 +617,9 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
             </div>
           </div>
 
-          {/* Built-in Ready Presets: YouTube & Discord (Domains + Desktop Apps + Voice UDP) */}
+          {/* Built-in Ready Presets & Domains/Apps (Expert mode only; remain active under the hood in Auto) */}
+          {!isAuto && (
+          <>
           <div className="glass-card rounded-2xl p-4 border border-amber-400/25 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -790,6 +836,8 @@ export default function ZapretPanel({ state, runAction, notify, refreshState, bu
               </div>
             </div>
           </div>
+          </>
+          )}
         </>
       )}
     </div>

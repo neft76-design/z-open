@@ -172,3 +172,130 @@ func TestMultiPoolPolicyAndMultiProtocolURIs(t *testing.T) {
 		}
 	}
 }
+
+func TestDPIDirectOnlyPolicyValidation(t *testing.T) {
+	dr := DefaultDomainRouting()
+	dr.NormalizeDefaults()
+
+	pol := &PoolPolicy{
+		DPIDirectOnly: true,
+		DomainRouting: dr, // Expert rules referencing pool1 must remain intact and pass validation.
+		Zapret: &ZapretPolicyConfig{
+			Enabled:    true,
+			InstallDir: `C:\ProgramData\SNC-Client\zapret`,
+			Apps:       []string{`C:\Apps\Discord\Discord.exe`},
+		},
+	}
+	if err := pol.Validate(); err != nil {
+		t.Fatalf("valid DPIDirectOnly policy failed: %v", err)
+	}
+	if !pol.IsDPIDirectOnly() {
+		t.Fatalf("expected IsDPIDirectOnly() == true")
+	}
+	if pools := pol.AllVpnPools(); pools != nil {
+		t.Fatalf("expected AllVpnPools() == nil in DPIDirectOnly mode, got %d", len(pools))
+	}
+
+	disabled := &PoolPolicy{
+		DPIDirectOnly: true,
+		Zapret: &ZapretPolicyConfig{
+			Enabled:    false,
+			InstallDir: `C:\ProgramData\SNC-Client\zapret`,
+		},
+	}
+	if err := disabled.Validate(); err == nil {
+		t.Fatalf("expected error when zapret.enabled is false")
+	}
+
+	noDir := &PoolPolicy{
+		DPIDirectOnly: true,
+		Zapret: &ZapretPolicyConfig{
+			Enabled: true,
+		},
+	}
+	if err := noDir.Validate(); err == nil {
+		t.Fatalf("expected error when zapret.install_dir is empty")
+	}
+}
+
+func TestStrictVPNPoolHasNoDirectOrDPIDirectLeak(t *testing.T) {
+	dr := DefaultDomainRouting()
+	dr.NormalizeDefaults()
+
+	tun := DefaultTunConfig()
+	vless, err := ParseVPNURI("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?encryption=none&security=tls&type=xhttp&sni=vpn.example.test&path=%2Fxhttp&mode=auto&fp=chrome")
+	if err != nil {
+		t.Fatalf("ParseVPNURI failed: %v", err)
+	}
+	hy2, err := ParseVPNURI("hysteria2://supersecret@203.0.113.20:8443?sni=hy2.example.test#HY2")
+	if err != nil {
+		t.Fatalf("ParseVPNURI(hy2) failed: %v", err)
+	}
+
+	opts := RoutingEngineOptions{
+		UplinkInterface:   "Ethernet",
+		SystemWideDefault: true,
+		DirectApps:        []string{`C:\Apps\Yandex\browser.exe`},
+		ZapretActive:      true,
+		StrictVPN:         true,
+	}
+
+	xRaw, err := BuildXrayConfigWithOptions(tun, "203.0.113.10", vless, dr, "pool1", map[string]uint16{"pool1": 24101}, opts)
+	if err != nil {
+		t.Fatalf("BuildXrayConfigWithOptions failed: %v", err)
+	}
+	xs := string(xRaw)
+	for _, forbidden := range []string{`"freedom"`, `"77.88.8.8"`, `"dns-direct"`, `"yandex.ru"`} {
+		if strings.Contains(xs, forbidden) {
+			t.Fatalf("strict Xray config leaked %s:\n%s", forbidden, xs)
+		}
+	}
+	if !strings.Contains(xs, `"1.1.1.1"`) {
+		t.Fatalf("strict Xray config missing 1.1.1.1 DNS via proxy")
+	}
+
+	sRaw, err := BuildSingBoxConfigWithOptions(tun, "203.0.113.20", hy2, dr, "pool1", map[string]uint16{"pool1": 24101}, opts)
+	if err != nil {
+		t.Fatalf("BuildSingBoxConfigWithOptions failed: %v", err)
+	}
+	ss := string(sRaw)
+	for _, forbidden := range []string{`"type": "direct"`, `"77.88.8.8"`, `"dns-direct"`, `"yandex.ru"`} {
+		if strings.Contains(ss, forbidden) {
+			t.Fatalf("strict sing-box config leaked %s:\n%s", forbidden, ss)
+		}
+	}
+	if !strings.Contains(ss, `"1.1.1.1"`) {
+		t.Fatalf("strict sing-box config missing 1.1.1.1 DNS via proxy")
+	}
+
+	pol := &PoolPolicy{
+		Tun:            tun,
+		Pool1StrictVPN: true,
+		Pool1Apps:      []string{`C:\Apps\Chrome\chrome.exe`},
+		XrayExePath:    `C:\ProgramData\SNC\xray.exe`,
+		VpnServerIPs:   []string{"203.0.113.10"},
+		VpnServerPort:  443,
+		ExtraPools: []VpnPoolSpec{
+			{
+				ID:        "pool2",
+				StrictVPN: false,
+				Tun: TunConfig{
+					Name:        "SNC-Pool2-TUN",
+					AddressCIDR: "10.240.1.2/24",
+					GatewayIP:   "10.240.1.1",
+					DNSServers:  []string{"1.1.1.1"},
+					MTU:         1500,
+					Metric:      510,
+				},
+				Apps: []string{`C:\Apps\Edge\msedge.exe`},
+			},
+		},
+	}
+	if pol.AllVpnPoolsStrict() {
+		t.Fatalf("expected AllVpnPoolsStrict() == false when pool2 is non-strict")
+	}
+	pol.ExtraPools[0].StrictVPN = true
+	if !pol.AllVpnPoolsStrict() {
+		t.Fatalf("expected AllVpnPoolsStrict() == true when all pools are strict")
+	}
+}

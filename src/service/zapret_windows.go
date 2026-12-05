@@ -48,7 +48,15 @@ type ZapretManager struct {
 }
 
 func NewZapretManager(pol *core.PoolPolicy, physIfIndex int, allVpnIPs []string) *ZapretManager {
-	runtimeDir := filepath.Join(filepath.Dir(pol.XrayExePath), "zapret-runtime")
+	runtimeDir := ""
+	if pol != nil && strings.TrimSpace(pol.XrayExePath) != "" {
+		runtimeDir = filepath.Join(filepath.Dir(pol.XrayExePath), "zapret-runtime")
+	} else if pol != nil && pol.Zapret != nil && strings.TrimSpace(pol.Zapret.InstallDir) != "" {
+		runtimeDir = filepath.Join(filepath.Dir(pol.Zapret.InstallDir), "zapret-runtime")
+	} else {
+		exeSelf, _ := os.Executable()
+		runtimeDir = filepath.Join(filepath.Dir(exeSelf), "zapret-runtime")
+	}
 	zm := &ZapretManager{
 		pol:         pol,
 		runtimeDir:  runtimeDir,
@@ -159,8 +167,8 @@ func (z *ZapretManager) startLocked(strategyID, customArgs string, overrideHostl
 	}
 
 	installDir := z.resolveInstallDirLocked()
-	winwsExe := filepath.Join(installDir, "bin", "winws.exe")
-	if _, err := os.Stat(winwsExe); err != nil {
+	winwsExe, isV2, hasWinws := core.ResolveWinwsBinary(installDir)
+	if !hasWinws {
 		z.lastErr = "компонент Zapret (Flowseal) не установлен — скачайте его в настройках DPI-Direct"
 		return errors.New(z.lastErr)
 	}
@@ -205,6 +213,7 @@ func (z *ZapretManager) startLocked(strategyID, customArgs string, overrideHostl
 	enableDiscordVoice := core.HasDiscordDomains(targetDomains)
 	args, needsTS, err := core.BuildIsolatedWinwsArgsWithOptions(preset, customArgs, physIdx, hostlistPath, exHostPath, exIpsetPath, core.WinwsBuildOptions{
 		BinDir:             filepath.Join(installDir, "bin"),
+		LuaDir:             filepath.Join(installDir, "lua"),
 		EnableDiscordVoice: enableDiscordVoice,
 	})
 	if err != nil {
@@ -216,14 +225,18 @@ func (z *ZapretManager) startLocked(strategyID, customArgs string, overrideHostl
 		enableWindowsTCPTimestamps()
 	}
 
+	exeName := filepath.Base(winwsExe)
 	cmd := exec.Command(winwsExe, args...)
 	cmd.Dir = filepath.Join(installDir, "bin")
+	if isV2 {
+		cmd.Env = append(os.Environ(), "EXEDIR="+filepath.Join(installDir, "bin"))
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 	}
 	if err := cmd.Start(); err != nil {
-		z.lastErr = fmt.Sprintf("запуск winws.exe: %v", err)
+		z.lastErr = fmt.Sprintf("запуск %s: %v", exeName, err)
 		return err
 	}
 	z.cmd = cmd
@@ -234,14 +247,14 @@ func (z *ZapretManager) startLocked(strategyID, customArgs string, overrideHostl
 		_ = c.Wait()
 	}(cmd)
 
-	// Wait briefly to confirm winws did not exit immediately (e.g. AV block on WinDivert64.sys).
+	// Wait briefly to confirm winws/winws2 did not exit immediately (e.g. AV block on WinDivert64.sys).
 	time.Sleep(800 * time.Millisecond)
 	if !z.isRunningLocked() {
-		z.lastErr = "winws.exe завершился сразу после запуска (возможно, антивирус заблокировал WinDivert64.sys)"
+		z.lastErr = fmt.Sprintf("%s завершился сразу после запуска (возможно, антивирус заблокировал WinDivert64.sys или не загрузился Lua-скрипт)", exeName)
 		return errors.New(z.lastErr)
 	}
 	z.lastErr = ""
-	log.Printf("DPI-Direct winws started (pid=%d, ifIndex=%d, strategy=%q, domains=%d)", z.pid, physIdx, z.strategyID, domCount)
+	log.Printf("DPI-Direct %s started (pid=%d, ifIndex=%d, v2=%v, strategy=%q, domains=%d)", exeName, z.pid, physIdx, isV2, z.strategyID, domCount)
 	return nil
 }
 
@@ -350,8 +363,9 @@ func (z *ZapretManager) stopWinwsLocked(unloadDriver bool) {
 	}
 	z.cmd = nil
 	z.pid = 0
-	// Ensure no stale winws.exe child remains holding WinDivert handle.
+	// Ensure no stale winws.exe / winws2.exe child remains holding WinDivert handle.
 	runHiddenQuick("taskkill.exe", "/F", "/IM", "winws.exe")
+	runHiddenQuick("taskkill.exe", "/F", "/IM", "winws2.exe")
 	if unloadDriver {
 		time.Sleep(250 * time.Millisecond)
 		runHiddenQuick("sc.exe", "stop", "WinDivert")

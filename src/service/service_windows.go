@@ -135,12 +135,129 @@ func (w *poolWorker) snapshot() PoolRuntimeStatus {
 	return st
 }
 
+// detectPhysicalUplinkWithRetry polls for an active physical IPv4 uplink for up to 20s.
+func detectPhysicalUplinkWithRetry(ctx context.Context, required bool) (*xray.UplinkInterface, error) {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		up, uErr := xray.DetectPhysicalUplink()
+		if uErr == nil && up != nil {
+			log.Printf("Physical uplink detected: %q (ifIndex=%d)", up.Name, up.Index)
+			return up, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			if required {
+				return nil, fmt.Errorf("active physical IPv4 uplink required: %w", uErr)
+			}
+			return nil, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(1 * time.Second):
+		}
+	}
+}
+
+func handleZapretControlCommand(req ControlRequest, zapretMgr *ZapretManager) (ControlResponse, bool) {
+	switch strings.ToLower(strings.TrimSpace(req.Cmd)) {
+	case "zapret-status":
+		return ControlResponse{
+			OK:          true,
+			Zapret:      zapretMgr.Status(),
+			ZapretProbe: zapretMgr.GetProbeStatus(),
+		}, true
+	case "zapret-apply-strategy":
+		if err := zapretMgr.ApplyStrategy(req.StrategyID, req.CustomArgs); err != nil {
+			return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status()}, true
+		}
+		return ControlResponse{OK: true, Zapret: zapretMgr.Status()}, true
+	case "zapret-toggle":
+		en := true
+		if req.Enabled != nil {
+			en = *req.Enabled
+		}
+		if err := zapretMgr.SetEnabled(en); err != nil {
+			return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status()}, true
+		}
+		return ControlResponse{OK: true, Zapret: zapretMgr.Status()}, true
+	case "zapret-probe-start":
+		st, err := zapretMgr.StartProbe(req)
+		if err != nil {
+			return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status(), ZapretProbe: st}, true
+		}
+		return ControlResponse{OK: true, Zapret: zapretMgr.Status(), ZapretProbe: st}, true
+	case "zapret-probe-status":
+		return ControlResponse{
+			OK:          true,
+			Zapret:      zapretMgr.Status(),
+			ZapretProbe: zapretMgr.GetProbeStatus(),
+		}, true
+	case "zapret-probe-cancel":
+		zapretMgr.CancelProbe()
+		return ControlResponse{
+			OK:          true,
+			Zapret:      zapretMgr.Status(),
+			ZapretProbe: zapretMgr.GetProbeStatus(),
+		}, true
+	default:
+		return ControlResponse{}, false
+	}
+}
+
+func runDPIDirectOnlyController(ctx context.Context, pol *core.PoolPolicy, wfpMgr *wfp.Manager) error {
+	// Ensure no stale SNC fail-closed WFP filters remain when running standalone DPI-Direct without VPN pools.
+	if err := wfpMgr.ClearAll(); err != nil {
+		log.Printf("warn: clear WFP barriers in standalone DPI-Direct mode: %v", err)
+	}
+	uplink, err := detectPhysicalUplinkWithRetry(ctx, true)
+	if err != nil {
+		return err
+	}
+	zapretMgr := NewZapretManager(pol, uplink.Index, nil)
+	if err := zapretMgr.Start(); err != nil {
+		return fmt.Errorf("DPI-Direct standalone startup failed: %w", err)
+	}
+	defer zapretMgr.Stop()
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	var bgWg sync.WaitGroup
+	bgWg.Add(1)
+	go func() {
+		defer bgWg.Done()
+		err := ServeControlPipe(watchCtx, func(req ControlRequest) ControlResponse {
+			if strings.TrimSpace(req.Cmd) == "" || strings.EqualFold(strings.TrimSpace(req.Cmd), "status") {
+				return buildControlStatus(nil, wfpMgr, zapretMgr)
+			}
+			if resp, handled := handleZapretControlCommand(req, zapretMgr); handled {
+				resp.DPIDirectOnly = true
+				return resp
+			}
+			return ControlResponse{OK: false, DPIDirectOnly: true, Error: fmt.Sprintf("unsupported command %q in standalone DPI-Direct mode", req.Cmd)}
+		})
+		if err != nil {
+			log.Printf("control pipe stopped: %v", err)
+		}
+	}()
+
+	log.Printf("Standalone DPI-Direct controller active (ifIndex=%d, WFP barriers=0)", uplink.Index)
+	<-ctx.Done()
+	watchCancel()
+	bgWg.Wait()
+	return nil
+}
+
 // runController enforces the strict startup & multi-pool isolation invariants:
 //  1. Apply and read-back verify WFP BOOTTIME + PERSISTENT barriers BEFORE starting any tunnel.
 //  2. Validate Xray-core JSON configs via stdin for every configured VPN pool.
 //  3. Launch SharedStatePublisher, ProcessWatcher, Named Pipe admin IPC, and N concurrent pool workers.
 func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.VPNOutboundConfig) error {
 	wfpMgr := wfp.NewManager()
+	if pol.IsDPIDirectOnly() {
+		return runDPIDirectOnlyController(ctx, pol, wfpMgr)
+	}
 	if err := wfpMgr.ApplyStaticBarriers(pol); err != nil {
 		return fmt.Errorf("apply static WFP barriers: %w", err)
 	}
@@ -165,31 +282,13 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		allVpnIPs = append(allVpnIPs, pool.VpnServerIPs...)
 	}
 	if pol.SystemWideDefault || pol.HasZapretActive() {
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			up, uErr := xray.DetectPhysicalUplink()
-			if uErr == nil && up != nil {
-				uplink = up
-				uplinkName = up.Name
-				break
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if time.Now().After(deadline) {
-				if pol.SystemWideDefault {
-					return fmt.Errorf("system-wide VPN mode requires an active physical IPv4 uplink: %w", uErr)
-				}
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(1 * time.Second):
-			}
+		var uErr error
+		uplink, uErr = detectPhysicalUplinkWithRetry(ctx, pol.SystemWideDefault)
+		if uErr != nil {
+			return fmt.Errorf("system-wide VPN mode requires an active physical IPv4 uplink: %w", uErr)
 		}
 		if uplink != nil {
-			log.Printf("Physical uplink detected: %q (ifIndex=%d)", uplink.Name, uplink.Index)
+			uplinkName = uplink.Name
 		}
 	}
 
@@ -270,6 +369,9 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 	}()
 
 	ipcHandler := func(req ControlRequest) ControlResponse {
+		if resp, handled := handleZapretControlCommand(req, zapretMgr); handled {
+			return resp
+		}
 		switch strings.ToLower(strings.TrimSpace(req.Cmd)) {
 		case "", "status":
 			return buildControlStatus(workers, wfpMgr, zapretMgr)
@@ -302,45 +404,6 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 				time.Sleep(150 * time.Millisecond)
 			}
 			return buildControlStatus(workers, wfpMgr, zapretMgr)
-		case "zapret-status":
-			return ControlResponse{
-				OK:          true,
-				Zapret:      zapretMgr.Status(),
-				ZapretProbe: zapretMgr.GetProbeStatus(),
-			}
-		case "zapret-apply-strategy":
-			if err := zapretMgr.ApplyStrategy(req.StrategyID, req.CustomArgs); err != nil {
-				return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status()}
-			}
-			return ControlResponse{OK: true, Zapret: zapretMgr.Status()}
-		case "zapret-toggle":
-			en := true
-			if req.Enabled != nil {
-				en = *req.Enabled
-			}
-			if err := zapretMgr.SetEnabled(en); err != nil {
-				return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status()}
-			}
-			return ControlResponse{OK: true, Zapret: zapretMgr.Status()}
-		case "zapret-probe-start":
-			st, err := zapretMgr.StartProbe(req)
-			if err != nil {
-				return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status(), ZapretProbe: st}
-			}
-			return ControlResponse{OK: true, Zapret: zapretMgr.Status(), ZapretProbe: st}
-		case "zapret-probe-status":
-			return ControlResponse{
-				OK:          true,
-				Zapret:      zapretMgr.Status(),
-				ZapretProbe: zapretMgr.GetProbeStatus(),
-			}
-		case "zapret-probe-cancel":
-			zapretMgr.CancelProbe()
-			return ControlResponse{
-				OK:          true,
-				Zapret:      zapretMgr.Status(),
-				ZapretProbe: zapretMgr.GetProbeStatus(),
-			}
 		default:
 			return ControlResponse{OK: false, Error: fmt.Sprintf("unsupported control command %q", req.Cmd)}
 		}
@@ -457,8 +520,12 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 			log.Printf("warn: pool %s publish live state failed: %v", w.spec.ID, err)
 		}
 
-		log.Printf("Pool %s tunnel UP (%s, ifIndex=%d, LUID=%d, xrayPID=%d), Outbound=%s",
-			w.spec.ID, tunInfo.Name, tunInfo.Index, tunInfo.LUID, xpid, w.outbound.RedactedString())
+		tunFilters := 0
+		if vb, vErr := wfpMgr.VerifyBarriers(); vErr == nil && vb != nil {
+			tunFilters = vb.TunnelFilters
+		}
+		log.Printf("Pool %s tunnel UP (%s, ifIndex=%d, LUID=%d, tunIP=%s, xrayPID=%d, wfpTunnel=%d, strictKS=%v), Outbound=%s",
+			w.spec.ID, tunInfo.Name, tunInfo.Index, tunInfo.LUID, w.localIP, xpid, tunFilters, pol.SystemWideStrictKillSwitch, w.outbound.RedactedString())
 
 		ticker := time.NewTicker(1 * time.Second)
 		healthy := true
@@ -512,9 +579,10 @@ func buildControlStatus(workers []*poolWorker, wfpMgr *wfp.Manager, zapretMgr *Z
 	}
 	st, err := wfpMgr.VerifyBarriers()
 	resp := ControlResponse{
-		OK:    err == nil,
-		Pools: pools,
-		WFP:   st,
+		OK:            err == nil,
+		DPIDirectOnly: len(workers) == 0 && zapretMgr != nil,
+		Pools:         pools,
+		WFP:           st,
 	}
 	if zapretMgr != nil {
 		resp.Zapret = zapretMgr.Status()
@@ -608,7 +676,9 @@ func installWindowsService(exePath, policyPath, vlessDpapiPath string) error {
 	args := []string{
 		"--mode=service",
 		"--policy=" + policyPath,
-		"--vless-dpapi-file=" + vlessDpapiPath,
+	}
+	if strings.TrimSpace(vlessDpapiPath) != "" {
+		args = append(args, "--vless-dpapi-file="+vlessDpapiPath)
 	}
 	s, err = m.CreateService(
 		serviceName,

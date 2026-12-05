@@ -60,6 +60,7 @@ type PoolSpecState struct {
 	ID          string   `json:"id"`
 	DisplayName string   `json:"display_name"`
 	Color       string   `json:"color"` // cyan | violet | emerald | amber
+	StrictVPN   bool     `json:"strict_vpn,omitempty"`
 	TunName     string   `json:"tun_name"`
 	AddressCIDR string   `json:"address_cidr"`
 	GatewayIP   string   `json:"gateway_ip"`
@@ -71,7 +72,10 @@ type PoolSpecState struct {
 
 // VaultData is persisted at C:\ProgramData\SNC-Client\vault.json without plaintext secrets.
 type VaultData struct {
-	Servers               []ServerProfile           `json:"servers"`
+	UIMode                     string                    `json:"ui_mode,omitempty"`      // "auto" | "expert"
+	VPNEnabled                 *bool                     `json:"vpn_enabled,omitempty"`  // nil => true
+	SystemWideStrictKillSwitch bool                      `json:"system_wide_strict_kill_switch,omitempty"`
+	Servers                    []ServerProfile           `json:"servers"`
 	Subscriptions         []SubscriptionItem        `json:"subscriptions"`
 	Pools                 []PoolSpecState           `json:"pools"`
 	DirectApps            []string                  `json:"direct_apps"`
@@ -82,6 +86,22 @@ type VaultData struct {
 	WhitelistAppsExcluded []string                  `json:"whitelist_apps_excluded,omitempty"`
 	WhitelistAppsCustom   []string                  `json:"whitelist_apps_custom,omitempty"`
 	PendingApply          bool                      `json:"pending_apply"`
+}
+
+// EffectiveUIMode returns "expert" when explicitly selected, otherwise "auto".
+func (d VaultData) EffectiveUIMode() string {
+	if strings.EqualFold(strings.TrimSpace(d.UIMode), "expert") {
+		return "expert"
+	}
+	return "auto"
+}
+
+// IsVPNEnabled reports whether VPN pools are enabled (default: true).
+func (d VaultData) IsVPNEnabled() bool {
+	if d.VPNEnabled == nil {
+		return true
+	}
+	return *d.VPNEnabled
 }
 
 // IsSystemWide reports whether all Windows traffic defaults into pool1 on startup (default: true).
@@ -165,9 +185,10 @@ type ManualServerInput struct {
 
 // ImportResult summarizes a clipboard/text/file/subscription import.
 type ImportResult struct {
-	Added   int    `json:"added"`
-	Updated int    `json:"updated"`
-	Message string `json:"message"`
+	Added        int    `json:"added"`
+	Updated      int    `json:"updated"`
+	LastServerID string `json:"last_server_id,omitempty"`
+	Message      string `json:"message"`
 }
 
 type VaultStore struct {
@@ -419,6 +440,9 @@ func (v *VaultStore) upsertServers(items []core.ImportedServer, subID string) (I
 		if !replaced {
 			v.data.Servers = append(v.data.Servers, prof)
 			res.Added++
+		}
+		if res.LastServerID == "" {
+			res.LastServerID = prof.ID
 		}
 		// Automatically attach first imported server to pool1 if pool1 has no server yet.
 		if len(v.data.Pools) > 0 && v.data.Pools[0].ServerID == "" {

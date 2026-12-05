@@ -72,10 +72,16 @@ static DWORD    g_extraXrayPid[2]= {0, 0};
 static uint32_t g_extraTunIp1    = 0;
 static uint32_t g_lastGen        = 0;
 static LONG     g_dnsSeq         = 100;
+static int      g_envPinned      = 0;
+static ULONGLONG g_lastPidPollMs = 0;
+static CRITICAL_SECTION g_cfgLock;
+static int      g_locksReady     = 0;
 static WCHAR    g_dllPathW[MAX_PATH] = {0};
 
 static HANDLE               g_liveMap  = NULL;
 static const SncLiveConfig *g_liveView = NULL;
+
+static void refresh_live_state(void);
 
 static int is_any_tun_if(DWORD ifIdx) {
     if (ifIdx == 0) return 0;
@@ -190,41 +196,6 @@ static const SncLiveConfig *open_shm_view(LPCWSTR baseName, HANDLE *outMap) {
     return NULL;
 }
 
-static void refresh_live_state(void) {
-    if (!g_liveView) {
-        if (g_mode == MODE_POOL1 && g_poolSlot >= 0 && g_poolSlot < 4) {
-            WCHAR slotName[64];
-            _snwprintf(slotName, 64, L"SNC_PoolState_%d", g_poolSlot);
-            slotName[63] = 0;
-            g_liveView = open_shm_view(slotName, &g_liveMap);
-        }
-        if (!g_liveView && !(g_mode == MODE_POOL1 && g_poolSlot > 0)) {
-            g_liveView = open_shm_view(L"SNC_LiveState_v1", &g_liveMap);
-        }
-    }
-    if (!g_liveView) return;
-    if (g_liveView->magic != SNC_SHM_MAGIC || g_liveView->version != SNC_SHM_VERSION) return;
-
-    uint32_t gen = g_liveView->generation;
-    if (gen == 0 || gen == g_lastGen) return;
-
-    if (g_liveView->tunIpNet != 0) g_tunIP = g_liveView->tunIpNet;
-    if (g_liveView->tunIfIndex != 0) g_tunIfIndex = g_liveView->tunIfIndex;
-    if (g_liveView->xrayPid != 0) g_xrayPid = g_liveView->xrayPid;
-    if (g_mode == MODE_POOL2) {
-        for (int i = 0; i < 3; i++) g_extraTunIf[i] = g_liveView->extraTunIf[i];
-        for (int i = 0; i < 2; i++) g_extraXrayPid[i] = g_liveView->extraXrayPid[i];
-        g_extraTunIp1 = g_liveView->extraTunIp1;
-        g_physIfIndex = g_liveView->physIfIndex;
-        if (g_liveView->hasHideIp) {
-            g_hideKey = g_liveView->hideKey;
-            g_hideMask = g_liveView->hideMask;
-            g_hasHideIP = 1;
-        }
-    }
-    g_lastGen = gen;
-}
-
 /* Ancestor PID lookup fallback so sandboxed/env-stripped child processes still inherit watcher Pool mode. */
 typedef struct {
     DWORD UniqueProcessId;
@@ -270,6 +241,8 @@ static void apply_shm_record(const SncLiveConfig *cfg) {
     if (cfg->xrayPid != 0) g_xrayPid = cfg->xrayPid;
     if (g_mode == MODE_POOL1 && cfg->extraTunIp1 >= 1 && cfg->extraTunIp1 <= 4) {
         g_poolSlot = (int)(cfg->extraTunIp1 - 1);
+    } else if (g_mode != MODE_POOL1) {
+        g_poolSlot = -1;
     }
     if (g_mode == MODE_POOL2) {
         for (int i = 0; i < 3; i++) g_extraTunIf[i] = cfg->extraTunIf[i];
@@ -282,6 +255,141 @@ static void apply_shm_record(const SncLiveConfig *cfg) {
             g_hasHideIP = 1;
         }
     }
+}
+
+static void close_live_view_locked(void) {
+    if (g_liveView) {
+        UnmapViewOfFile(g_liveView);
+        g_liveView = NULL;
+    }
+    if (g_liveMap) {
+        CloseHandle(g_liveMap);
+        g_liveMap = NULL;
+    }
+    g_lastGen = 0;
+}
+
+static void reset_pool_runtime_locked(void) {
+    g_tunIP = 0;
+    g_tunIfIndex = 0;
+    g_physIfIndex = 0;
+    g_xrayPid = 0;
+    g_hideKey = 0;
+    g_hideMask = 0;
+    g_hasHideIP = 0;
+    g_extraTunIp1 = 0;
+    memset(g_extraTunIf, 0, sizeof(g_extraTunIf));
+    memset(g_extraXrayPid, 0, sizeof(g_extraXrayPid));
+}
+
+static int poll_pid_config_locked(void) {
+    DWORD probePid = g_selfPid;
+    for (int depth = 0; depth < 5 && probePid != 0; depth++) {
+        WCHAR nameBuf[64];
+        _snwprintf(nameBuf, 64, L"SNC_PidCfg_%lu", (unsigned long)probePid);
+        nameBuf[63] = 0;
+        HANDLE hPidMap = NULL;
+        const SncLiveConfig *pidView = open_shm_view(nameBuf, &hPidMap);
+        if (pidView) {
+            int newMode = (pidView->mode == MODE_POOL1 || pidView->mode == MODE_POOL2) ? (int)pidView->mode : MODE_NONE;
+            int newSlot = (newMode == MODE_POOL1 && pidView->extraTunIp1 >= 1 && pidView->extraTunIp1 <= 4)
+                ? (int)(pidView->extraTunIp1 - 1)
+                : -1;
+            if (newMode != g_mode || newSlot != g_poolSlot) {
+                close_live_view_locked();
+                reset_pool_runtime_locked();
+            }
+            if (newMode == MODE_NONE) {
+                g_mode = MODE_NONE;
+                g_poolSlot = -1;
+            } else {
+                apply_shm_record(pidView);
+            }
+            UnmapViewOfFile(pidView);
+            CloseHandle(hPidMap);
+            return 1;
+        }
+        probePid = get_parent_pid(probePid);
+    }
+    if (!g_envPinned) {
+        close_live_view_locked();
+        reset_pool_runtime_locked();
+        g_mode = MODE_NONE;
+        g_poolSlot = -1;
+    }
+    return 0;
+}
+
+static void refresh_live_state(void) {
+    EnterCriticalSection(&g_cfgLock);
+
+    int tombstoned = (g_liveView && (g_liveView->magic != SNC_SHM_MAGIC || g_liveView->version != SNC_SHM_VERSION));
+    if (tombstoned) {
+        close_live_view_locked();
+        if (!g_envPinned) {
+            g_lastPidPollMs = GetTickCount64();
+            poll_pid_config_locked();
+        }
+    } else if (!g_envPinned) {
+        ULONGLONG now = GetTickCount64();
+        if (g_lastPidPollMs == 0 || (now - g_lastPidPollMs) >= 500) {
+            g_lastPidPollMs = now;
+            poll_pid_config_locked();
+        }
+    }
+
+    if (g_mode == MODE_NONE) {
+        LeaveCriticalSection(&g_cfgLock);
+        return;
+    }
+
+    if (!g_liveView) {
+        if (g_mode == MODE_POOL1 && g_poolSlot >= 0 && g_poolSlot < 4) {
+            WCHAR slotName[64];
+            _snwprintf(slotName, 64, L"SNC_PoolState_%d", g_poolSlot);
+            slotName[63] = 0;
+            g_liveView = open_shm_view(slotName, &g_liveMap);
+        }
+        if (!g_liveView && !(g_mode == MODE_POOL1 && g_poolSlot > 0)) {
+            g_liveView = open_shm_view(L"SNC_LiveState_v1", &g_liveMap);
+        }
+    }
+    if (!g_liveView) {
+        LeaveCriticalSection(&g_cfgLock);
+        return;
+    }
+    if (g_liveView->magic != SNC_SHM_MAGIC || g_liveView->version != SNC_SHM_VERSION) {
+        close_live_view_locked();
+        if (!g_envPinned) {
+            g_lastPidPollMs = GetTickCount64();
+            poll_pid_config_locked();
+        }
+        LeaveCriticalSection(&g_cfgLock);
+        return;
+    }
+
+    uint32_t gen = g_liveView->generation;
+    if (gen == 0 || gen == g_lastGen) {
+        LeaveCriticalSection(&g_cfgLock);
+        return;
+    }
+
+    if (g_liveView->tunIpNet != 0) g_tunIP = g_liveView->tunIpNet;
+    if (g_liveView->tunIfIndex != 0) g_tunIfIndex = g_liveView->tunIfIndex;
+    if (g_liveView->xrayPid != 0) g_xrayPid = g_liveView->xrayPid;
+    if (g_mode == MODE_POOL2) {
+        for (int i = 0; i < 3; i++) g_extraTunIf[i] = g_liveView->extraTunIf[i];
+        for (int i = 0; i < 2; i++) g_extraXrayPid[i] = g_liveView->extraXrayPid[i];
+        g_extraTunIp1 = g_liveView->extraTunIp1;
+        g_physIfIndex = g_liveView->physIfIndex;
+        if (g_liveView->hasHideIp) {
+            g_hideKey = g_liveView->hideKey;
+            g_hideMask = g_liveView->hideMask;
+            g_hasHideIP = 1;
+        }
+    }
+    g_lastGen = gen;
+    LeaveCriticalSection(&g_cfgLock);
 }
 
 static void track_dns_ptr(void *p) {
@@ -345,7 +453,19 @@ static int enforce_pool1_socket(SOCKET s, const struct sockaddr *target) {
     if (target->sa_family == AF_INET6) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)target;
         static const uint8_t lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-        if (memcmp(&sin6->sin6_addr, lo6, 16) != 0) {
+        static const uint8_t v4mapPrefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        const uint8_t *b = (const uint8_t *)&sin6->sin6_addr;
+        if (memcmp(b, v4mapPrefix, 12) == 0) {
+            uint32_t mappedNet = 0;
+            memcpy(&mappedNet, b + 12, 4);
+            if (mappedNet == 0 || is_loopback_v4(mappedNet)) return 0;
+            if (g_tunIfIndex != 0) {
+                DWORD ifNet = htonl(g_tunIfIndex);
+                setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char *)&ifNet, sizeof(ifNet));
+            }
+            return 0;
+        }
+        if (memcmp(b, lo6, 16) != 0) {
             WSASetLastError(WSAENETUNREACH);
             return SOCKET_ERROR;
         }
@@ -378,7 +498,7 @@ static int enforce_pool1_socket(SOCKET s, const struct sockaddr *target) {
 
 /* Minimal RFC-1035 DNS A query over UDP pinned strictly to SNC-Pool1-TUN. */
 static int query_single_dns_over_tun(const uint8_t *pkt, int pos, uint16_t txid, uint32_t dnsServerHostOrder, uint32_t *outIPs, int maxIPs) {
-    SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, 0);
     if (s == INVALID_SOCKET) {
         s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     }
@@ -518,8 +638,13 @@ static uint16_t parse_port_str(const char *svc) {
 }
 
 static INT WSAAPI Hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA *pHints, PADDRINFOA *ppResult) {
-    if (g_mode != MODE_POOL1 || is_literal_or_localhost(pNodeName)) {
+    refresh_live_state();
+    if (g_mode != MODE_POOL1 || g_tunIfIndex == 0 || g_tunIP == 0 || is_literal_or_localhost(pNodeName)) {
         return orig_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
+    }
+    if (pHints && pHints->ai_family == AF_INET6) {
+        if (ppResult) *ppResult = NULL;
+        return WSAHOST_NOT_FOUND;
     }
     if (!ppResult) return WSAEINVAL;
     *ppResult = NULL;
@@ -555,7 +680,8 @@ static INT WSAAPI Hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const AD
 }
 
 static INT WSAAPI Hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRINFOW *pHints, PADDRINFOW *ppResult) {
-    if (g_mode != MODE_POOL1 || !pNodeName) {
+    refresh_live_state();
+    if (g_mode != MODE_POOL1 || g_tunIfIndex == 0 || g_tunIP == 0 || !pNodeName) {
         return orig_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     }
     char hostUtf8[256];
@@ -568,6 +694,10 @@ static INT WSAAPI Hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const
     }
     if (is_literal_or_localhost(hostUtf8)) {
         return orig_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
+    }
+    if (pHints && pHints->ai_family == AF_INET6) {
+        if (ppResult) *ppResult = NULL;
+        return WSAHOST_NOT_FOUND;
     }
     if (!ppResult) return WSAEINVAL;
     *ppResult = NULL;
@@ -608,7 +738,8 @@ static INT WSAAPI Hook_GetAddrInfoExW(
     PTIMEVAL timeout, LPOVERLAPPED lpOverlapped,
     LPLOOKUPSERVICE_COMPLETION_ROUTINE lpCompletionRoutine, LPHANDLE lpNameHandle
 ) {
-    if (g_mode != MODE_POOL1 || !pName) {
+    refresh_live_state();
+    if (g_mode != MODE_POOL1 || !pName || lpOverlapped != NULL || lpCompletionRoutine != NULL || g_tunIfIndex == 0 || g_tunIP == 0) {
         return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     }
     char hostUtf8[256];
@@ -621,6 +752,11 @@ static INT WSAAPI Hook_GetAddrInfoExW(
     }
     if (is_literal_or_localhost(hostUtf8)) {
         return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
+    }
+    if (pHints && pHints->ai_family == AF_INET6) {
+        if (ppResult) *ppResult = NULL;
+        if (lpNameHandle) *lpNameHandle = NULL;
+        return WSAHOST_NOT_FOUND;
     }
     if (!ppResult) return WSAEINVAL;
     *ppResult = NULL;
@@ -738,6 +874,7 @@ static int WSAAPI Hook_WSAIoctl(
     LPWSAOVERLAPPED lpOverlapped, LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine
 ) {
     int rc = orig_WSAIoctl(s, dwIoControlCode, lpvInBuffer, cbInBuffer, lpvOutBuffer, cbOutBuffer, lpcbBytesReturned, lpOverlapped, lpCompletionRoutine);
+    refresh_live_state();
     if (rc == 0 && (g_mode == MODE_POOL1 || g_mode == MODE_POOL2) &&
         dwIoControlCode == SIO_GET_EXTENSION_FUNCTION_POINTER &&
         lpvInBuffer && cbInBuffer >= sizeof(GUID) && lpvOutBuffer) {
@@ -772,6 +909,7 @@ static int should_keep_adapter(DWORD ifIndex, DWORD ipv6IfIndex, DWORD ifType) {
 
 static ULONG WINAPI Hook_GetAdaptersAddresses(ULONG Family, ULONG Flags, PVOID Reserved, PIP_ADAPTER_ADDRESSES AdapterAddresses, PULONG SizePointer) {
     ULONG rc = orig_GetAdaptersAddresses(Family, Flags, Reserved, AdapterAddresses, SizePointer);
+    refresh_live_state();
     if (rc != ERROR_SUCCESS || !AdapterAddresses || g_mode == MODE_NONE) return rc;
 
     PIP_ADAPTER_ADDRESSES kept[128];
@@ -798,6 +936,7 @@ static ULONG WINAPI Hook_GetAdaptersAddresses(ULONG Family, ULONG Flags, PVOID R
 
 static ULONG WINAPI Hook_GetAdaptersInfo(PIP_ADAPTER_INFO AdapterInfo, PULONG SizePointer) {
     ULONG rc = orig_GetAdaptersInfo(AdapterInfo, SizePointer);
+    refresh_live_state();
     if (rc != ERROR_SUCCESS || !AdapterInfo || g_mode == MODE_NONE) return rc;
 
     PIP_ADAPTER_INFO kept[128];
@@ -822,8 +961,8 @@ static ULONG WINAPI Hook_GetAdaptersInfo(PIP_ADAPTER_INFO AdapterInfo, PULONG Si
 
 static DWORD WINAPI Hook_GetIpAddrTable(PMIB_IPADDRTABLE pIpAddrTable, PULONG pdwSize, BOOL bOrder) {
     DWORD rc = orig_GetIpAddrTable(pIpAddrTable, pdwSize, bOrder);
-    if (rc != NO_ERROR || !pIpAddrTable || g_mode == MODE_NONE) return rc;
     refresh_live_state();
+    if (rc != NO_ERROR || !pIpAddrTable || g_mode == MODE_NONE) return rc;
 
     DWORD out = 0;
     for (DWORD i = 0; i < pIpAddrTable->dwNumEntries; i++) {
@@ -849,8 +988,8 @@ static DWORD WINAPI Hook_GetIpAddrTable(PMIB_IPADDRTABLE pIpAddrTable, PULONG pd
 
 static DWORD WINAPI Hook_GetIpForwardTable(PMIB_IPFORWARDTABLE pIpForwardTable, PULONG pdwSize, BOOL bOrder) {
     DWORD rc = orig_GetIpForwardTable(pIpForwardTable, pdwSize, bOrder);
-    if (rc != NO_ERROR || !pIpForwardTable || g_mode == MODE_NONE) return rc;
     refresh_live_state();
+    if (rc != NO_ERROR || !pIpForwardTable || g_mode == MODE_NONE) return rc;
 
     DWORD out = 0;
     for (DWORD i = 0; i < pIpForwardTable->dwNumEntries; i++) {
@@ -873,8 +1012,8 @@ static DWORD WINAPI Hook_GetIpForwardTable(PMIB_IPFORWARDTABLE pIpForwardTable, 
 
 static DWORD WINAPI Hook_GetIpForwardTable2(ADDRESS_FAMILY Family, PMIB_IPFORWARD_TABLE2 *Table) {
     DWORD rc = orig_GetIpForwardTable2(Family, Table);
-    if (rc != NO_ERROR || !Table || !(*Table) || g_mode == MODE_NONE) return rc;
     refresh_live_state();
+    if (rc != NO_ERROR || !Table || !(*Table) || g_mode == MODE_NONE) return rc;
 
     PMIB_IPFORWARD_TABLE2 tbl = *Table;
     ULONG out = 0;
@@ -940,8 +1079,8 @@ static void compact_table(void *baseRows, DWORD *pNumEntries, size_t rowSize, in
 
 static DWORD WINAPI Hook_GetExtendedTcpTable(PVOID pTcpTable, PDWORD pdwSize, BOOL bOrder, ULONG ulAf, TCP_TABLE_CLASS TableClass, ULONG Reserved) {
     DWORD rc = orig_GetExtendedTcpTable(pTcpTable, pdwSize, bOrder, ulAf, TableClass, Reserved);
-    if (rc != NO_ERROR || !pTcpTable || g_mode == MODE_NONE) return rc;
     refresh_live_state();
+    if (rc != NO_ERROR || !pTcpTable || g_mode == MODE_NONE) return rc;
 
     if (ulAf == AF_INET) {
         switch (TableClass) {
@@ -990,8 +1129,8 @@ static DWORD WINAPI Hook_GetExtendedTcpTable(PVOID pTcpTable, PDWORD pdwSize, BO
 
 static DWORD WINAPI Hook_GetExtendedUdpTable(PVOID pUdpTable, PDWORD pdwSize, BOOL bOrder, ULONG ulAf, UDP_TABLE_CLASS TableClass, ULONG Reserved) {
     DWORD rc = orig_GetExtendedUdpTable(pUdpTable, pdwSize, bOrder, ulAf, TableClass, Reserved);
-    if (rc != NO_ERROR || !pUdpTable || g_mode == MODE_NONE) return rc;
     refresh_live_state();
+    if (rc != NO_ERROR || !pUdpTable || g_mode == MODE_NONE) return rc;
 
     if (ulAf == AF_INET) {
         switch (TableClass) {
@@ -1174,6 +1313,14 @@ static BOOL WINAPI Hook_CreateProcessW(
     LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo,
     LPPROCESS_INFORMATION lpProcessInformation
 ) {
+    refresh_live_state();
+    if (g_mode == MODE_NONE) {
+        return orig_CreateProcessW(
+            lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+            bInheritHandles, dwCreationFlags, lpEnvironment,
+            lpCurrentDirectory, lpStartupInfo, lpProcessInformation
+        );
+    }
     BOOL callerSuspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
     BOOL skipInject = (callerSuspended && is_chromium_subprocess_w(lpCommandLine));
     BOOL ok = orig_CreateProcessW(
@@ -1191,6 +1338,14 @@ static BOOL WINAPI Hook_CreateProcessA(
     LPCSTR lpCurrentDirectory, LPSTARTUPINFOA lpStartupInfo,
     LPPROCESS_INFORMATION lpProcessInformation
 ) {
+    refresh_live_state();
+    if (g_mode == MODE_NONE) {
+        return orig_CreateProcessA(
+            lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+            bInheritHandles, dwCreationFlags, lpEnvironment,
+            lpCurrentDirectory, lpStartupInfo, lpProcessInformation
+        );
+    }
     BOOL callerSuspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
     BOOL skipInject = (callerSuspended && is_chromium_subprocess_a(lpCommandLine));
     BOOL ok = orig_CreateProcessA(
@@ -1208,6 +1363,14 @@ static BOOL WINAPI Hook_CreateProcessAsUserW(
     LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo,
     LPPROCESS_INFORMATION lpProcessInformation
 ) {
+    refresh_live_state();
+    if (g_mode == MODE_NONE) {
+        return orig_CreateProcessAsUserW(
+            hToken, lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+            bInheritHandles, dwCreationFlags, lpEnvironment,
+            lpCurrentDirectory, lpStartupInfo, lpProcessInformation
+        );
+    }
     BOOL callerSuspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
     BOOL skipInject = callerSuspended;
     BOOL ok = orig_CreateProcessAsUserW(
@@ -1231,8 +1394,13 @@ static void init_config_from_env_and_shm(void) {
     g_selfPid = GetCurrentProcessId();
 
     if (GetEnvironmentVariableA("SNC_POOL_MODE", buf, sizeof(buf)) > 0) {
-        if (_stricmp(buf, "POOL1") == 0) g_mode = MODE_POOL1;
-        else if (_stricmp(buf, "POOL2") == 0) g_mode = MODE_POOL2;
+        if (_stricmp(buf, "POOL1") == 0) {
+            g_mode = MODE_POOL1;
+            g_envPinned = 1;
+        } else if (_stricmp(buf, "POOL2") == 0) {
+            g_mode = MODE_POOL2;
+            g_envPinned = 1;
+        }
     }
     if (GetEnvironmentVariableA("SNC_TUN_IP", buf, sizeof(buf)) > 0) {
         g_tunIP = parse_ipv4_net(buf);
@@ -1296,8 +1464,6 @@ static void install_hooks(void) {
         MH_CreateHookApi(L"ws2_32.dll", "sendto",          Hook_sendto,          (LPVOID *)&orig_sendto);
         MH_CreateHookApi(L"ws2_32.dll", "WSASendTo",       Hook_WSASendTo,       (LPVOID *)&orig_WSASendTo);
         MH_CreateHookApi(L"ws2_32.dll", "WSAIoctl",        Hook_WSAIoctl,        (LPVOID *)&orig_WSAIoctl);
-    }
-    if (g_mode == MODE_POOL1) {
         MH_CreateHookApi(L"ws2_32.dll", "getaddrinfo",     Hook_getaddrinfo,     (LPVOID *)&orig_getaddrinfo);
         MH_CreateHookApi(L"ws2_32.dll", "GetAddrInfoW",    Hook_GetAddrInfoW,    (LPVOID *)&orig_GetAddrInfoW);
         MH_CreateHookApi(L"ws2_32.dll", "freeaddrinfo",    Hook_freeaddrinfo,    (LPVOID *)&orig_freeaddrinfo);
@@ -1318,23 +1484,21 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         GetModuleFileNameW(hModule, g_dllPathW, MAX_PATH);
         g_dllPathW[MAX_PATH - 1] = 0;
         InitializeCriticalSection(&g_dnsLock);
+        InitializeCriticalSection(&g_cfgLock);
+        g_locksReady = 1;
         init_config_from_env_and_shm();
         if (g_mode != MODE_NONE) {
             install_hooks();
         }
         break;
     case DLL_PROCESS_DETACH:
-        MH_DisableHook(MH_ALL_HOOKS);
-        MH_Uninitialize();
-        if (g_liveView) {
-            UnmapViewOfFile(g_liveView);
-            g_liveView = NULL;
+        if (g_locksReady) {
+            MH_DisableHook(MH_ALL_HOOKS);
+            MH_Uninitialize();
+            close_live_view_locked();
+            DeleteCriticalSection(&g_cfgLock);
+            DeleteCriticalSection(&g_dnsLock);
         }
-        if (g_liveMap) {
-            CloseHandle(g_liveMap);
-            g_liveMap = NULL;
-        }
-        DeleteCriticalSection(&g_dnsLock);
         break;
     }
     return TRUE;

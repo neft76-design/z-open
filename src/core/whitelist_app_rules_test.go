@@ -33,11 +33,29 @@ func TestDynamicAppPresetMatchingPortableInstallersAndExclusions(t *testing.T) {
 		t.Fatalf("unrelated browser.exe must NOT match, got %+v", m)
 	}
 
-	// 5. Point exclusion of Yandex Browser MUST block browser.exe even though ru-app-yandex-music has MatchAnyExeByPub=true for YANDEX LLC!
+	// 5. Point exclusion of Yandex Browser MUST block browser.exe, service_update.exe, and Yandex.exe
+	// even though they are signed by YANDEX LLC (must not be hijacked by ru-app-yandex-music)!
+	m = cfg.Match(`C:\Program Files (x86)\Yandex\YandexBrowser\26.11.1.1152\service_update.exe`, "YANDEX LLC", "Yandex Browser", "YANDEX LLC")
+	if !m.Matched || m.RuleID != "ru-app-yandex-browser" {
+		t.Fatalf("expected service_update.exe to match ru-app-yandex-browser before exclusion, got %+v", m)
+	}
+	m = cfg.Match(`C:\Users\user\AppData\Local\Yandex\YaPin\Yandex.exe`, "YANDEX LLC", "Yandex Browser", "YANDEX LLC")
+	if !m.Matched || m.RuleID != "ru-app-yandex-browser" {
+		t.Fatalf("expected YaPin Yandex.exe to match ru-app-yandex-browser before exclusion, got %+v", m)
+	}
+
 	cfg.ExcludedIDs = []string{"ru-app-yandex-browser"}
 	m = cfg.Match(`D:\MyBrowser\browser.exe`, "YANDEX LLC", "Yandex Browser", "YANDEX LLC")
 	if m.Matched {
 		t.Fatalf("excluded Yandex Browser must NOT fall through to generic Yandex publisher rule, got %+v", m)
+	}
+	m = cfg.Match(`C:\Program Files (x86)\Yandex\YandexBrowser\26.11.1.1152\service_update.exe`, "YANDEX LLC", "Yandex Browser", "YANDEX LLC")
+	if m.Matched {
+		t.Fatalf("excluded Yandex Browser service_update.exe must NOT match ru-app-yandex-music, got %+v", m)
+	}
+	m = cfg.Match(`C:\Users\user\AppData\Local\Yandex\YaPin\Yandex.exe`, "YANDEX LLC", "Yandex Browser", "YANDEX LLC")
+	if m.Matched {
+		t.Fatalf("excluded YaPin Yandex.exe must NOT match ru-app-yandex-music, got %+v", m)
 	}
 	// While Yandex Music installer still matches!
 	m = cfg.Match(`C:\Users\user\Downloads\YandexMusicSetup.exe`, "YANDEX LLC", "Yandex Music", "YANDEX LLC")

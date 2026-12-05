@@ -25,6 +25,7 @@ func TestWFPStructABI(t *testing.T) {
 		{"FWPM_SUBLAYER0", unsafe.Sizeof(FWPM_SUBLAYER0{}), 72},
 		{"FWP_VALUE0", unsafe.Sizeof(FWP_VALUE0{}), 16},
 		{"FWP_V4_ADDR_AND_MASK", unsafe.Sizeof(FWP_V4_ADDR_AND_MASK{}), 8},
+		{"FWP_V6_ADDR_AND_MASK", unsafe.Sizeof(FWP_V6_ADDR_AND_MASK{}), 17},
 		{"FWPM_FILTER_CONDITION0", unsafe.Sizeof(FWPM_FILTER_CONDITION0{}), 40},
 		{"FWPM_ACTION0", unsafe.Sizeof(FWPM_ACTION0{}), 20},
 		{"FWPM_FILTER0", unsafe.Sizeof(FWPM_FILTER0{}), 200},
@@ -85,14 +86,46 @@ func TestBuildServiceMatchSDReadOnly(t *testing.T) {
 }
 
 func TestWFPWeightsInRange(t *testing.T) {
-	weights := []uint8{weightPool1Block, weightXrayBlock, weightXrayPermit, weightPool2Tun, weightPool1Tun}
+	weights := []uint8{
+		weightGlobalBlock,
+		weightPool1Block,
+		weightXrayBlock,
+		weightGlobalSafePermit,
+		weightSystemWideTun,
+		weightXrayPermit,
+		weightPool2Tun,
+		weightPool1Tun,
+	}
 	for _, w := range weights {
 		if w > 15 {
 			t.Fatalf("WFP FWP_UINT8 weight %d exceeds max 15", w)
 		}
 	}
-	if !(weightPool1Block < weightXrayPermit && weightXrayPermit < weightPool2Tun && weightPool2Tun < weightPool1Tun) {
-		t.Fatalf("invalid WFP weight ordering: p1blk=%d xrayPerm=%d p2tun=%d p1tun=%d",
-			weightPool1Block, weightXrayPermit, weightPool2Tun, weightPool1Tun)
+	if !(weightGlobalBlock < weightPool1Block &&
+		weightPool1Block < weightGlobalSafePermit &&
+		weightGlobalSafePermit < weightSystemWideTun &&
+		weightSystemWideTun < weightXrayPermit &&
+		weightXrayPermit < weightPool2Tun &&
+		weightPool2Tun < weightPool1Tun) {
+		t.Fatalf("invalid WFP weight ordering: gblk=%d p1blk=%d gsafe=%d swtun=%d xrayPerm=%d p2tun=%d p1tun=%d",
+			weightGlobalBlock, weightPool1Block, weightGlobalSafePermit, weightSystemWideTun, weightXrayPermit, weightPool2Tun, weightPool1Tun)
+	}
+}
+
+func TestWFPLoopbackAndLocalAddressConstants(t *testing.T) {
+	if FWP_MATCH_FLAGS_ALL_SET != 6 {
+		t.Fatalf("FWP_MATCH_FLAGS_ALL_SET = %d, want 6", FWP_MATCH_FLAGS_ALL_SET)
+	}
+	if FWP_CONDITION_FLAG_IS_LOOPBACK != 0x00000001 {
+		t.Fatalf("FWP_CONDITION_FLAG_IS_LOOPBACK = 0x%x, want 0x1", FWP_CONDITION_FLAG_IS_LOOPBACK)
+	}
+	if FWPM_CONDITION_IP_LOCAL_ADDRESS.Data1 != 0xd9ee00de {
+		t.Fatalf("unexpected FWPM_CONDITION_IP_LOCAL_ADDRESS GUID: %+v", FWPM_CONDITION_IP_LOCAL_ADDRESS)
+	}
+	if FWPM_CONDITION_IP_LOCAL_PORT.Data1 != 0x0c1ba1af {
+		t.Fatalf("unexpected FWPM_CONDITION_IP_LOCAL_PORT GUID: %+v", FWPM_CONDITION_IP_LOCAL_PORT)
+	}
+	if FWPM_CONDITION_FLAGS.Data1 != 0x632ce23b {
+		t.Fatalf("unexpected FWPM_CONDITION_FLAGS GUID: %+v", FWPM_CONDITION_FLAGS)
 	}
 }

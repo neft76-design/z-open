@@ -69,6 +69,18 @@ func main() {
 		if err != nil {
 			log.Fatalf("validate-config input error: %v", err)
 		}
+		if pol.IsDPIDirectOnly() {
+			winws := filepath.Join(pol.Zapret.InstallDir, "bin", "winws.exe")
+			divert := filepath.Join(pol.Zapret.InstallDir, "bin", "WinDivert64.sys")
+			if _, err := os.Stat(winws); err != nil {
+				log.Fatalf("dpi-direct-only validation failed (winws.exe missing): %v", err)
+			}
+			if _, err := os.Stat(divert); err != nil {
+				log.Fatalf("dpi-direct-only validation failed (WinDivert64.sys missing): %v", err)
+			}
+			fmt.Printf("OK [dpi-direct-only]: %s\n", pol.Zapret.InstallDir)
+			return
+		}
 		pools := pol.AllVpnPools()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -150,8 +162,15 @@ func main() {
 		if err != nil {
 			log.Fatalf("os.Executable: %v", err)
 		}
-		if *policyPath == "" || *vlessDpapiFile == "" {
-			log.Fatal("--policy and --vless-dpapi-file are required for install")
+		if *policyPath == "" {
+			log.Fatal("--policy is required for install")
+		}
+		pol, err := loadPolicy(*policyPath)
+		if err != nil {
+			log.Fatalf("install policy error: %v", err)
+		}
+		if !pol.IsDPIDirectOnly() && *vlessDpapiFile == "" {
+			log.Fatal("--vless-dpapi-file is required for install")
 		}
 		if err := installWindowsService(exePath, *policyPath, *vlessDpapiFile); err != nil {
 			log.Fatalf("install service failed: %v", err)
@@ -261,6 +280,9 @@ func loadMultiPoolInputs(policyPath, vlessFile, vlessDpapiFile string, fromStdin
 	if err != nil {
 		return nil, nil, err
 	}
+	if pol.IsDPIDirectOnly() {
+		return pol, nil, nil
+	}
 	var primaryURI string
 	switch {
 	case fromStdin:
@@ -339,6 +361,7 @@ func buildPoolEngineAndConfig(pol *core.PoolPolicy, pool core.VpnPoolSpec, outbo
 		SystemWideDefault: pol.SystemWideDefault,
 		DirectApps:        pol.EffectiveDirectApps(),
 		ZapretActive:      pol.HasZapretActive(),
+		StrictVPN:         pool.StrictVPN,
 	}
 	if core.EngineForProtocol(outbound) == "singbox" {
 		sbExe := strings.TrimSpace(pol.SingBoxExePath)

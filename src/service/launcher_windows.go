@@ -206,27 +206,90 @@ func LaunchPoolWithShield(poolSlot int, exePath string, args []string, dllPath s
 
 // IsShieldLoaded reports whether snc-env-guard*.dll is already mapped in pid.
 func IsShieldLoaded(pid uint32) bool {
+	loaded, _ := checkShieldModuleState(pid, "")
+	return loaded
+}
+
+// readPESizeOfImage reads SizeOfImage from a PE/PE32+ file header on disk.
+func readPESizeOfImage(path string) (uint32, bool) {
+	if strings.TrimSpace(path) == "" {
+		return 0, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+
+	var dos [64]byte
+	if _, err := f.ReadAt(dos[:], 0); err != nil {
+		return 0, false
+	}
+	if dos[0] != 'M' || dos[1] != 'Z' {
+		return 0, false
+	}
+	peOff := int64(binary.LittleEndian.Uint32(dos[0x3C:0x40]))
+	if peOff <= 0 || peOff > 1024*1024 {
+		return 0, false
+	}
+	var hdr [24 + 64]byte
+	if _, err := f.ReadAt(hdr[:], peOff); err != nil {
+		return 0, false
+	}
+	if hdr[0] != 'P' || hdr[1] != 'E' || hdr[2] != 0 || hdr[3] != 0 {
+		return 0, false
+	}
+	optMagic := binary.LittleEndian.Uint16(hdr[24:26])
+	if optMagic != 0x10B && optMagic != 0x20B {
+		return 0, false
+	}
+	soi := binary.LittleEndian.Uint32(hdr[24+56 : 24+60])
+	if soi == 0 {
+		return 0, false
+	}
+	return soi, true
+}
+
+// checkShieldModuleState reports whether snc-env-guard*.dll is loaded in pid and whether
+// the mapped module is stale (loaded from an .old. path or SizeOfImage mismatches dllPath on disk).
+func checkShieldModuleState(pid uint32, dllPath string) (loaded bool, stale bool) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPMODULE|windows.TH32CS_SNAPMODULE32, pid)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer windows.CloseHandle(snap)
 
 	var me windows.ModuleEntry32
 	me.Size = uint32(unsafe.Sizeof(me))
 	if err := windows.Module32First(snap, &me); err != nil {
-		return false
+		return false, false
 	}
 	for {
 		mod := strings.ToLower(windows.UTF16ToString(me.Module[:]))
 		if strings.HasPrefix(mod, "snc-env-guard") {
-			return true
+			loaded = true
+			exePath := strings.ToLower(windows.UTF16ToString(me.ExePath[:]))
+			if strings.Contains(exePath, ".old.") {
+				stale = true
+			} else if strings.TrimSpace(dllPath) != "" {
+				dir := filepath.Dir(dllPath)
+				target := filepath.Join(dir, "snc-env-guard-x64.dll")
+				if strings.Contains(mod, "x86") {
+					target = filepath.Join(dir, "snc-env-guard-x86.dll")
+				} else if _, stErr := os.Stat(target); stErr != nil {
+					target = dllPath
+				}
+				if expectedSOI, ok := readPESizeOfImage(target); ok && me.ModBaseSize != expectedSOI {
+					stale = true
+				}
+			}
+			return loaded, stale
 		}
 		if err := windows.Module32Next(snap, &me); err != nil {
 			break
 		}
 	}
-	return false
+	return false, false
 }
 
 var (

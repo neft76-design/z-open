@@ -12,8 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -78,8 +76,7 @@ func (z *ZapretManager) StartProbe(req ipc.ControlRequest) (*ipc.ZapretProbeStat
 		return nil, err
 	}
 
-	winwsExe := filepath.Join(installDir, "bin", "winws.exe")
-	if _, err := os.Stat(winwsExe); err != nil {
+	if _, _, hasWinws := core.ResolveWinwsBinary(installDir); !hasWinws {
 		return nil, errors.New("компонент Zapret (Flowseal) не установлен — сначала скачайте его")
 	}
 

@@ -8,6 +8,12 @@ function callBackend(name, ...args) {
 
 export const api = {
   getDashboardState: () => callBackend('GetDashboardState'),
+  setUIMode: (mode) => callBackend('SetUIMode', mode),
+  setVPNEnabled: (enabled) => callBackend('SetVPNEnabled', !!enabled),
+  autoConnectKey: (raw) => callBackend('AutoConnectKey', raw),
+  autoConnectClipboard: () => callBackend('AutoConnectClipboard'),
+  autoConnectFile: () => callBackend('AutoConnectFile'),
+  autoSelectServer: (serverId) => callBackend('AutoSelectServer', serverId),
   importFromText: (raw) => callBackend('ImportFromText', raw),
   importFromClipboard: () => callBackend('ImportFromClipboard'),
   importFromFile: () => callBackend('ImportFromFile'),
@@ -42,6 +48,8 @@ export const api = {
   addManualServerForWizard: (input) => callBackend('AddManualServerForWizard', input),
   createPoolConfigured: (req) => callBackend('CreatePoolConfigured', req),
   setSystemWideDefault: (enabled) => callBackend('SetSystemWideDefault', enabled),
+  setPoolStrictVPN: (poolId, strict) => callBackend('SetPoolStrictVPN', poolId, !!strict),
+  setSystemWideStrictKillSwitch: (enabled) => callBackend('SetSystemWideStrictKillSwitch', !!enabled),
   setWhitelistTarget: (target) => callBackend('SetWhitelistTarget', target),
   setWhitelistAppsEnabled: (enabled) => callBackend('SetWhitelistAppsEnabled', enabled),
   setWhitelistAppExcluded: (idOrPath, excluded) => callBackend('SetWhitelistAppExcluded', idOrPath, excluded),
@@ -74,4 +82,5 @@ export const api = {
   checkAppUpdate: () => callBackend('CheckAppUpdate'),
   downloadAndInstallAppUpdate: () => callBackend('DownloadAndInstallAppUpdate'),
   openExternalURL: (url) => callBackend('OpenExternalURL', url),
+  hideToTray: () => callBackend('HideToTray'),
 }

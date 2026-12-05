@@ -82,7 +82,7 @@ func DefaultRussianAppRules() []DynamicAppRule {
 			ID:                "ru-app-yandex-browser",
 			Name:              "Яндекс Браузер",
 			Category:          "ecosystem",
-			ExeNames:          []string{"browser.exe"},
+			ExeNames:          []string{"browser.exe", "service_update.exe", "yandex.exe"},
 			PathContains:      []string{"yandex"},
 			PublisherContains: []string{"yandex llc", "ооо «яндекс»", "yandex"},
 		},
@@ -91,7 +91,7 @@ func DefaultRussianAppRules() []DynamicAppRule {
 			Name:              "Яндекс Музыка",
 			Category:          "media",
 			ExeNames:          []string{"yandexmusic.exe", "яндекс музыка.exe"},
-			PublisherContains: []string{"yandex llc", "ооо «яндекс»", "yandex"},
+			PublisherContains: []string{"yandex music", "яндекс музыка"},
 			MatchAnyExeByPub:  true,
 		},
 		{

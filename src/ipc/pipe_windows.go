@@ -125,12 +125,13 @@ type ZapretProbeStatus struct {
 
 // ControlResponse summarizes controller health, all VPN pools, Zapret DPI-Direct, and active WFP barriers.
 type ControlResponse struct {
-	OK          bool                 `json:"ok"`
-	Error       string               `json:"error,omitempty"`
-	Pools       []PoolRuntimeStatus  `json:"pools,omitempty"`
-	WFP         *wfp.BarrierStatus   `json:"wfp,omitempty"`
-	Zapret      *ZapretRuntimeStatus `json:"zapret,omitempty"`
-	ZapretProbe *ZapretProbeStatus   `json:"zapret_probe,omitempty"`
+	OK            bool                 `json:"ok"`
+	Error         string               `json:"error,omitempty"`
+	DPIDirectOnly bool                 `json:"dpi_direct_only,omitempty"`
+	Pools         []PoolRuntimeStatus  `json:"pools,omitempty"`
+	WFP           *wfp.BarrierStatus   `json:"wfp,omitempty"`
+	Zapret        *ZapretRuntimeStatus `json:"zapret,omitempty"`
+	ZapretProbe   *ZapretProbeStatus   `json:"zapret_probe,omitempty"`
 }
 
 // ServeControlPipe serves admin-only Named Pipe requests until ctx is canceled.

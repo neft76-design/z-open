@@ -5,6 +5,9 @@ package main
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,12 +22,14 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/vital/snc/core"
 	"github.com/vital/snc/drivers/wfp"
 	"github.com/vital/snc/ipc"
+	"github.com/vital/snc/transports/xray"
 	wailsrt "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -69,26 +74,51 @@ type PoolView struct {
 	RxBytes        uint64 `json:"rx_bytes"`
 }
 
+type KillSwitchState struct {
+	Mode           string   `json:"mode"`                      // off | armed | triggered
+	Scope          string   `json:"scope"`                     // none | strict_global | pool_fail_closed
+	Active         bool     `json:"active"`
+	Triggered      bool     `json:"triggered"`
+	Reason         string   `json:"reason,omitempty"`
+	BlockedPools   []string `json:"blocked_pools,omitempty"`
+	BootFilters    int      `json:"boot_filters"`
+	PersistFilters int      `json:"persist_filters"`
+	TunnelFilters  int      `json:"tunnel_filters"`
+}
+
+type UplinkSummary struct {
+	Online  bool   `json:"online"`
+	Name    string `json:"name,omitempty"`
+	IfIndex int    `json:"if_index,omitempty"`
+}
+
 type DashboardState struct {
-	Elevated             bool                      `json:"elevated"`
-	ServiceExists        bool                      `json:"service_exists"`
-	ServiceRunning       bool                      `json:"service_running"`
-	PendingApply         bool                      `json:"pending_apply"`
-	SystemWideDefault    bool                      `json:"system_wide_default"`
-	WhitelistTarget      string                    `json:"whitelist_target"`
-	WhitelistAppsEnabled bool                      `json:"whitelist_apps_enabled"`
-	WhitelistApps        []WhitelistAppView        `json:"whitelist_apps"`
-	WFP                  *wfp.BarrierStatus        `json:"wfp"`
-	Engines              EngineHealth              `json:"engines"`
-	Pools                []PoolView                `json:"pools"`
-	DirectApps           []string                  `json:"direct_apps"`
-	DomainRouting        *core.DomainRoutingConfig `json:"domain_routing"`
-	Zapret               ZapretClientState         `json:"zapret"`
-	AppVersion           string                    `json:"app_version"`
-	AppUpdate            AppUpdateInfo             `json:"app_update"`
-	Servers              []ServerProfile           `json:"servers"`
-	Subscriptions        []SubscriptionItem        `json:"subscriptions"`
-	LastError            string                    `json:"last_error,omitempty"`
+	UIMode                     string                    `json:"ui_mode"`
+	VPNEnabled                 bool                      `json:"vpn_enabled"`
+	DPIDirectOnlyActive        bool                      `json:"dpi_direct_only_active"`
+	Elevated                   bool                      `json:"elevated"`
+	ServiceExists              bool                      `json:"service_exists"`
+	ServiceRunning             bool                      `json:"service_running"`
+	PendingApply               bool                      `json:"pending_apply"`
+	SystemWideDefault          bool                      `json:"system_wide_default"`
+	SystemWideStrictKillSwitch bool                      `json:"system_wide_strict_kill_switch"`
+	WhitelistTarget            string                    `json:"whitelist_target"`
+	WhitelistAppsEnabled       bool                      `json:"whitelist_apps_enabled"`
+	WhitelistApps              []WhitelistAppView        `json:"whitelist_apps"`
+	StaleShieldApps            []string                  `json:"stale_shield_apps,omitempty"`
+	KillSwitch                 KillSwitchState           `json:"kill_switch"`
+	NetworkUplink              UplinkSummary             `json:"network_uplink"`
+	WFP                        *wfp.BarrierStatus        `json:"wfp"`
+	Engines                    EngineHealth              `json:"engines"`
+	Pools                      []PoolView                `json:"pools"`
+	DirectApps                 []string                  `json:"direct_apps"`
+	DomainRouting              *core.DomainRoutingConfig `json:"domain_routing"`
+	Zapret                     ZapretClientState         `json:"zapret"`
+	AppVersion                 string                    `json:"app_version"`
+	AppUpdate                  AppUpdateInfo             `json:"app_update"`
+	Servers                    []ServerProfile           `json:"servers"`
+	Subscriptions              []SubscriptionItem        `json:"subscriptions"`
+	LastError                  string                    `json:"last_error,omitempty"`
 }
 
 type SelfCheckResult struct {
@@ -128,10 +158,18 @@ type NexusApp struct {
 	appUpdate     AppUpdateInfo
 	appReleaseAPI string
 
-	logMu    sync.Mutex
-	logs     []string
-	sensIPs  []string
-	lastErr  string
+	logMu           sync.Mutex
+	logs            []string
+	sensIPs         []string
+	lastErr         string
+	disableServiceIPC bool
+}
+
+func (a *NexusApp) queryManagedService() (exists bool, running bool) {
+	if a.disableServiceIPC || testing.Testing() {
+		return false, false
+	}
+	return queryWinService(sncServiceName)
 }
 
 func NewNexusApp(dataDir string) (*NexusApp, error) {
@@ -150,14 +188,35 @@ func NewNexusApp(dataDir string) (*NexusApp, error) {
 	return app, nil
 }
 
+func (a *NexusApp) restoreFromTray() {
+	if a.ctx == nil {
+		return
+	}
+	wailsrt.WindowShow(a.ctx)
+	wailsrt.WindowUnminimise(a.ctx)
+	if a.tray != nil {
+		a.tray.BringToFront()
+	}
+}
+
+// HideToTray hides the main window from the taskbar into the Windows system tray.
+func (a *NexusApp) HideToTray() error {
+	if a.ctx == nil {
+		return errors.New("окно GUI не инициализировано")
+	}
+	if a.tray == nil {
+		a.tray = InitWindowTray("Z Open", a.restoreFromTray)
+	}
+	if a.tray == nil || !a.tray.Ensure() {
+		return errors.New("значок в системном трее недоступен")
+	}
+	wailsrt.WindowHide(a.ctx)
+	return nil
+}
+
 func (a *NexusApp) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.tray = InitWindowTray("Z Open", func() {
-		if a.ctx != nil {
-			wailsrt.WindowUnminimise(a.ctx)
-			wailsrt.WindowShow(a.ctx)
-		}
-	})
+	a.tray = InitWindowTray("Z Open", a.restoreFromTray)
 	// Non-blocking background update checks for Zapret (Flowseal) and Z Open on startup.
 	go func() {
 		time.Sleep(2500 * time.Millisecond)
@@ -231,7 +290,7 @@ func (a *NexusApp) RelaunchElevated() error {
 
 func (a *NexusApp) GetDashboardState() DashboardState {
 	snap := a.vault.Snapshot()
-	svcExists, svcRun := queryWinService(sncServiceName)
+	svcExists, svcRun := a.queryManagedService()
 	vb, _ := wfp.NewManager().VerifyBarriers()
 	var ctl *ipc.ControlResponse
 	if svcRun {
@@ -277,26 +336,147 @@ func (a *NexusApp) GetDashboardState() DashboardState {
 	}
 	wlViews, _ := buildWhitelistAppViews(snap, a.getDetectedWhitelistApps(false), wlTarget)
 
+	sysWide := snap.IsSystemWide()
+	vpnEn := snap.IsVPNEnabled()
+	dpiOnly := ctl != nil && ctl.OK && ctl.DPIDirectOnly
+	ksState := evaluateKillSwitchState(sysWide, snap.SystemWideStrictKillSwitch, vpnEn, dpiOnly, svcRun, vb, views)
+	uplink := detectUplinkSummary()
+
 	return DashboardState{
-		Elevated:             a.IsElevated(),
-		ServiceExists:        svcExists,
-		ServiceRunning:       svcRun,
-		PendingApply:         snap.PendingApply,
-		SystemWideDefault:    snap.IsSystemWide(),
-		WhitelistTarget:      wlTarget,
-		WhitelistAppsEnabled: snap.IsWhitelistAppsEnabled(),
-		WhitelistApps:        wlViews,
-		WFP:                  vb,
-		Engines:              a.checkEngines(),
-		Pools:                views,
-		DirectApps:           snap.DirectApps,
-		DomainRouting:        snap.DomainRouting,
-		Zapret:               a.buildZapretClientState(snap, ctl),
-		AppVersion:           AppVersion,
-		AppUpdate:            a.getAppUpdateSnapshot(),
-		Servers:              snap.Servers,
-		Subscriptions:        snap.Subscriptions,
-		LastError:            a.lastErr,
+		UIMode:                     snap.EffectiveUIMode(),
+		VPNEnabled:                 vpnEn,
+		DPIDirectOnlyActive:        dpiOnly,
+		Elevated:                   a.IsElevated(),
+		ServiceExists:              svcExists,
+		ServiceRunning:             svcRun,
+		PendingApply:               snap.PendingApply,
+		SystemWideDefault:          sysWide,
+		SystemWideStrictKillSwitch: snap.SystemWideStrictKillSwitch,
+		WhitelistTarget:            wlTarget,
+		WhitelistAppsEnabled:       snap.IsWhitelistAppsEnabled(),
+		WhitelistApps:              wlViews,
+		StaleShieldApps:            a.detectStaleShieldProcesses(),
+		KillSwitch:                 ksState,
+		NetworkUplink:              uplink,
+		WFP:                        vb,
+		Engines:                    a.checkEngines(),
+		Pools:                      views,
+		DirectApps:                 snap.DirectApps,
+		DomainRouting:              snap.DomainRouting,
+		Zapret:                     a.buildZapretClientState(snap, ctl),
+		AppVersion:                 AppVersion,
+		AppUpdate:                  a.getAppUpdateSnapshot(),
+		Servers:                    snap.Servers,
+		Subscriptions:              snap.Subscriptions,
+		LastError:                  a.lastErr,
+	}
+}
+
+func evaluateKillSwitchState(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRunning bool, wfpStatus *wfp.BarrierStatus, pools []PoolView) KillSwitchState {
+	hasStatic := wfpStatus != nil && (wfpStatus.BootTimeFilters > 0 || wfpStatus.PersistentFilters > 0)
+	if !hasStatic {
+		return KillSwitchState{
+			Mode:  "off",
+			Scope: "none",
+		}
+	}
+	scope := "pool_fail_closed"
+	if sysWide && strictKS {
+		scope = "strict_global"
+	}
+	st := KillSwitchState{
+		Scope:          scope,
+		Active:         true,
+		BootFilters:    wfpStatus.BootTimeFilters,
+		PersistFilters: wfpStatus.PersistentFilters,
+		TunnelFilters:  wfpStatus.TunnelFilters,
+	}
+
+	if !svcRunning {
+		st.Mode = "triggered"
+		st.Triggered = true
+		for _, p := range pools {
+			st.BlockedPools = append(st.BlockedPools, p.ID)
+		}
+		if len(st.BlockedPools) == 0 && scope == "strict_global" {
+			st.BlockedPools = []string{"system"}
+		}
+		if scope == "strict_global" {
+			st.Reason = "Служба SNCNetworkController остановлена — глобальный WFP Kill-Switch блокирует утечку трафика мимо туннеля"
+		} else {
+			st.Reason = "Служба остановлена — WFP fail-closed барьер удерживает изолированные пулы от утечки напрямую"
+		}
+		return st
+	}
+
+	if svcRunning && !dpiOnlyActive && vpnEnabled {
+		var downPools []string
+		pool1Down := false
+		hasPool1 := false
+		for _, p := range pools {
+			if strings.EqualFold(p.ID, "pool1") {
+				hasPool1 = true
+			}
+			if !p.Up {
+				downPools = append(downPools, p.ID)
+				if strings.EqualFold(p.ID, "pool1") {
+					pool1Down = true
+				}
+			}
+		}
+		if !hasPool1 || len(pools) == 0 || wfpStatus.TunnelFilters == 0 {
+			pool1Down = true
+		}
+
+		if scope == "strict_global" && pool1Down {
+			st.Mode = "triggered"
+			st.Triggered = true
+			if len(downPools) > 0 {
+				st.BlockedPools = downPools
+			} else {
+				st.BlockedPools = []string{"pool1"}
+			}
+			st.Reason = "Туннель pool1 недоступен — глобальный WFP Kill-Switch заблокировал утечку трафика"
+			return st
+		}
+		if len(downPools) > 0 {
+			st.Mode = "triggered"
+			st.Triggered = true
+			st.BlockedPools = downPools
+			st.Reason = fmt.Sprintf("Туннель %s недоступен — WFP-барьер удерживает трафик пула в fail-closed", strings.Join(downPools, ", "))
+			return st
+		}
+
+		st.Mode = "armed"
+		if scope == "strict_global" {
+			st.Reason = "Глобальный WFP Kill-Switch на страже · туннели активны"
+		} else {
+			st.Reason = "WFP fail-closed барьер активен · туннели работают"
+		}
+		return st
+	}
+
+	st.Mode = "armed"
+	st.Reason = "WFP-барьер активен"
+	return st
+}
+
+func detectUplinkSummary() UplinkSummary {
+	if testing.Testing() {
+		return UplinkSummary{
+			Online:  true,
+			Name:    "Test-Uplink",
+			IfIndex: 1,
+		}
+	}
+	up, err := xray.DetectPhysicalUplink()
+	if err != nil || up == nil {
+		return UplinkSummary{Online: false}
+	}
+	return UplinkSummary{
+		Online:  true,
+		Name:    up.Name,
+		IfIndex: up.Index,
 	}
 }
 
@@ -320,6 +500,152 @@ func (a *NexusApp) checkEngines() EngineHealth {
 		EnvGuardPresent: exists("snc-env-guard.dll") && exists("snc-env-guard-x86.dll"),
 		ZapretPresent:   zapretOK,
 	}
+}
+
+func (a *NexusApp) SetUIMode(mode string) (DashboardState, error) {
+	norm := "auto"
+	if strings.EqualFold(strings.TrimSpace(mode), "expert") {
+		norm = "expert"
+	}
+	a.vault.mu.Lock()
+	a.vault.data.UIMode = norm
+	err := a.vault.saveLocked()
+	a.vault.mu.Unlock()
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	a.addLog("Режим интерфейса переключён: " + norm)
+	return a.GetDashboardState(), nil
+}
+
+func (a *NexusApp) SetVPNEnabled(enabled bool) (DashboardState, error) {
+	a.vault.mu.Lock()
+	val := enabled
+	a.vault.data.VPNEnabled = &val
+	a.vault.data.PendingApply = true
+	err := a.vault.saveLocked()
+	a.vault.mu.Unlock()
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	if enabled {
+		a.addLog("VPN-контур включён")
+	} else {
+		a.addLog("VPN-контур выключен (возможна автономная работа DPI-Direct)")
+	}
+	return a.GetDashboardState(), nil
+}
+
+// ensureDefaultPool1AndBindServerLocked ensures pool1 exists (preserving any extra pools/rules)
+// and binds serverID to pool1 while enabling VPN.
+func ensureDefaultPool1AndBindServerLocked(d *VaultData, serverID string) {
+	found := false
+	for i := range d.Pools {
+		if strings.EqualFold(d.Pools[i].ID, "pool1") {
+			d.Pools[i].ServerID = serverID
+			found = true
+			break
+		}
+	}
+	if !found {
+		pool1 := PoolSpecState{
+			ID:          "pool1",
+			DisplayName: "Основной VPN",
+			Color:       "cyan",
+			TunName:     "SNC-Pool1-TUN",
+			AddressCIDR: "10.240.0.2/24",
+			GatewayIP:   "10.240.0.1",
+			Metric:      500,
+			ServerID:    serverID,
+			Apps:        []string{},
+		}
+		d.Pools = append([]PoolSpecState{pool1}, d.Pools...)
+	}
+	en := true
+	d.VPNEnabled = &en
+	d.PendingApply = true
+}
+
+func (a *NexusApp) AutoConnectKey(raw string) (DashboardState, error) {
+	res, err := a.vault.ImportText(raw, "")
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	a.vault.mu.Lock()
+	srvID := res.LastServerID
+	if srvID == "" && len(a.vault.data.Servers) > 0 {
+		srvID = a.vault.data.Servers[len(a.vault.data.Servers)-1].ID
+	}
+	if srvID == "" {
+		a.vault.mu.Unlock()
+		return a.GetDashboardState(), errors.New("не найден ни один сервер после импорта")
+	}
+	ensureDefaultPool1AndBindServerLocked(&a.vault.data, srvID)
+	saveErr := a.vault.saveLocked()
+	a.vault.mu.Unlock()
+	if saveErr != nil {
+		return a.GetDashboardState(), saveErr
+	}
+	a.addLog("Авто-режим: ключ подключён к pool1 (" + res.Message + ")")
+	return a.GetDashboardState(), nil
+}
+
+func (a *NexusApp) AutoConnectClipboard() (DashboardState, error) {
+	txt, err := readClipboardText()
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	return a.AutoConnectKey(txt)
+}
+
+func (a *NexusApp) AutoConnectFile() (DashboardState, error) {
+	if a.ctx == nil {
+		return a.GetDashboardState(), errors.New("GUI контекст не инициализирован")
+	}
+	p, err := wailsrt.OpenFileDialog(a.ctx, wailsrt.OpenDialogOptions{
+		Title: "Выберите файл VPN-ключа или WireGuard/AmneziaWG .conf",
+		Filters: []wailsrt.FileFilter{
+			{DisplayName: "VPN конфиги и ключи (*.conf;*.txt;*.json)", Pattern: "*.conf;*.txt;*.json"},
+			{DisplayName: "Все файлы (*.*)", Pattern: "*.*"},
+		},
+	})
+	if err != nil || p == "" {
+		return a.GetDashboardState(), err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	return a.AutoConnectKey(string(b))
+}
+
+func (a *NexusApp) AutoSelectServer(serverID string) (DashboardState, error) {
+	id := strings.TrimSpace(serverID)
+	if id == "" {
+		return a.GetDashboardState(), errors.New("выберите сервер")
+	}
+	a.vault.mu.Lock()
+	exists := false
+	srvName := id
+	for _, s := range a.vault.data.Servers {
+		if s.ID == id {
+			exists = true
+			srvName = s.Name
+			break
+		}
+	}
+	if !exists {
+		a.vault.mu.Unlock()
+		return a.GetDashboardState(), fmt.Errorf("сервер %q не найден", id)
+	}
+	ensureDefaultPool1AndBindServerLocked(&a.vault.data, id)
+	err := a.vault.saveLocked()
+	a.vault.mu.Unlock()
+	if err != nil {
+		return a.GetDashboardState(), err
+	}
+	a.addLog("Авто-режим: выбран узел «" + srvName + "»")
+	return a.GetDashboardState(), nil
 }
 
 func (a *NexusApp) ImportFromText(raw string) (ImportResult, error) {
@@ -681,6 +1007,48 @@ func (a *NexusApp) SetSystemWideDefault(enabled bool) (DashboardState, error) {
 	return a.GetDashboardState(), err
 }
 
+// SetPoolStrictVPN toggles 100% strict VPN mode on a specific pool (disables DIRECT, DPI-Direct, and 77.88.8.8 inside that pool).
+func (a *NexusApp) SetPoolStrictVPN(poolID string, strict bool) (DashboardState, error) {
+	id := strings.ToLower(strings.TrimSpace(poolID))
+	a.vault.mu.Lock()
+	found := false
+	for i := range a.vault.data.Pools {
+		if strings.ToLower(strings.TrimSpace(a.vault.data.Pools[i].ID)) == id {
+			a.vault.data.Pools[i].StrictVPN = strict
+			found = true
+			break
+		}
+	}
+	if !found {
+		a.vault.mu.Unlock()
+		return a.GetDashboardState(), fmt.Errorf("пул %q не найден", poolID)
+	}
+	a.vault.data.PendingApply = true
+	err := a.vault.saveLocked()
+	a.vault.mu.Unlock()
+	if strict {
+		a.addLog(fmt.Sprintf("Пул %s: включён строгий 100%% VPN (DIRECT и DPI-Direct внутри пула отключены)", poolID))
+	} else {
+		a.addLog(fmt.Sprintf("Пул %s: включены доменные правила (DIRECT / DPI-Direct)", poolID))
+	}
+	return a.GetDashboardState(), err
+}
+
+// SetSystemWideStrictKillSwitch toggles WFP BOOTTIME+PERSISTENT global IPv4 kill-switch in system-wide mode.
+func (a *NexusApp) SetSystemWideStrictKillSwitch(enabled bool) (DashboardState, error) {
+	a.vault.mu.Lock()
+	a.vault.data.SystemWideStrictKillSwitch = enabled
+	a.vault.data.PendingApply = true
+	err := a.vault.saveLocked()
+	a.vault.mu.Unlock()
+	if enabled {
+		a.addLog("Глобальный строгий WFP Kill-Switch включён (блокировка не-LAN IPv4 при загрузке и сбое TUN)")
+	} else {
+		a.addLog("Глобальный строгий WFP Kill-Switch выключен")
+	}
+	return a.GetDashboardState(), err
+}
+
 // SetWhitelistTarget routes the built-in Russian White List (group + .ru/.рф) either to "direct"
 // (default bypass at startup) or into a chosen VPN pool ("pool1".."pool4").
 func (a *NexusApp) SetWhitelistTarget(target string) (DashboardState, error) {
@@ -758,6 +1126,41 @@ func (a *NexusApp) SetWhitelistAppExcluded(idOrPath string, excluded bool) (Dash
 	if key == "" {
 		return a.GetDashboardState(), errors.New("не указано приложение")
 	}
+
+	var matchedDef *WhitelistAppPresetDef
+	for _, def := range BuiltInWhitelistAppDefs() {
+		if strings.ToLower(strings.TrimSpace(def.ID)) == key {
+			cp := def
+			matchedDef = &cp
+			break
+		}
+	}
+	matchesEntry := func(exePath string) bool {
+		clean := filepath.Clean(strings.TrimSpace(exePath))
+		if clean == "" {
+			return false
+		}
+		if strings.ToLower(clean) == key || strings.ToLower(filepath.Base(clean)) == key {
+			return true
+		}
+		if matchedDef != nil {
+			return matchesWhitelistAppDefOrHelper(*matchedDef, clean)
+		}
+		return false
+	}
+	filterNotMatching := func(in []string) []string {
+		if len(in) == 0 {
+			return in
+		}
+		out := make([]string, 0, len(in))
+		for _, item := range in {
+			if !matchesEntry(item) {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+
 	a.vault.mu.Lock()
 	out := make([]string, 0, len(a.vault.data.WhitelistAppsExcluded))
 	for _, item := range a.vault.data.WhitelistAppsExcluded {
@@ -767,6 +1170,17 @@ func (a *NexusApp) SetWhitelistAppExcluded(idOrPath string, excluded bool) (Dash
 	}
 	if excluded {
 		out = append(out, key)
+		// Clear manual DIRECT overrides so excluding from the Russian White List is never shadowed.
+		a.vault.data.DirectApps = filterNotMatching(a.vault.data.DirectApps)
+	} else {
+		// Returning to the White List preset clears explicit pool/direct/DPI-Direct pins that would shadow it.
+		for i := range a.vault.data.Pools {
+			a.vault.data.Pools[i].Apps = filterNotMatching(a.vault.data.Pools[i].Apps)
+		}
+		a.vault.data.DirectApps = filterNotMatching(a.vault.data.DirectApps)
+		if a.vault.data.Zapret != nil {
+			a.vault.data.Zapret.Apps = filterNotMatching(a.vault.data.Zapret.Apps)
+		}
 	}
 	sort.Strings(out)
 	a.vault.data.WhitelistAppsExcluded = out
@@ -1161,6 +1575,23 @@ func (a *NexusApp) AssignAppToPool(exePath, targetPoolID string) (DashboardState
 			a.vault.mu.Unlock()
 			return a.GetDashboardState(), fmt.Errorf("пул %q не найден", targetPoolID)
 		}
+		// Keep built-in White List preset exclusions synced when user manually assigns a preset app into a VPN pool.
+		for _, def := range BuiltInWhitelistAppDefs() {
+			if matchesWhitelistAppDefOrHelper(def, clean) {
+				idLow := strings.ToLower(strings.TrimSpace(def.ID))
+				alreadyExcl := false
+				for _, ex := range a.vault.data.WhitelistAppsExcluded {
+					if strings.ToLower(strings.TrimSpace(ex)) == idLow {
+						alreadyExcl = true
+						break
+					}
+				}
+				if !alreadyExcl {
+					a.vault.data.WhitelistAppsExcluded = append(a.vault.data.WhitelistAppsExcluded, idLow)
+					sort.Strings(a.vault.data.WhitelistAppsExcluded)
+				}
+			}
+		}
 	}
 	a.vault.data.PendingApply = true
 	err := a.vault.saveLocked()
@@ -1189,19 +1620,108 @@ func removeAppEverywhereLocked(d *VaultData, exePath string) {
 	}
 }
 
+func appendUniqueAppPaths(dst []string, items []string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, x := range dst {
+		seen[strings.ToLower(filepath.Clean(x))] = true
+	}
+	for _, x := range items {
+		c := filepath.Clean(strings.TrimSpace(x))
+		if c == "" {
+			continue
+		}
+		k := strings.ToLower(c)
+		if !seen[k] {
+			seen[k] = true
+			dst = append(dst, c)
+		}
+	}
+	return dst
+}
+
+func (a *NexusApp) buildZapretPolicySection(snap VaultData) *core.ZapretPolicyConfig {
+	if snap.Zapret == nil {
+		return nil
+	}
+	cp := *snap.Zapret
+	cp.InstallDir = a.zapretDir()
+	cp.Apps = append([]string(nil), snap.Zapret.Apps...)
+	cp.ProbeTestURLs = append([]string(nil), snap.Zapret.ProbeTestURLs...)
+
+	// Attach dynamic path-independent desktop app rules (Discord, YouTube Music, FreeTube)
+	// matching whichever built-in DPI-Direct presets are currently enabled.
+	ytPresetOn, dcPresetOn := false, false
+	if snap.DomainRouting != nil {
+		for _, g := range snap.DomainRouting.Groups {
+			if !g.Enabled || !strings.EqualFold(g.Target, core.TargetDPIDirect) {
+				continue
+			}
+			if strings.EqualFold(g.ID, core.BuiltInDPIYouTubeGroupID) {
+				ytPresetOn = true
+			}
+			if strings.EqualFold(g.ID, core.BuiltInDPIDiscordGroupID) {
+				dcPresetOn = true
+			}
+		}
+	}
+	dpiRules := core.DefaultZapretAppRules(ytPresetOn, dcPresetOn)
+	if len(dpiRules) > 0 {
+		cp.AppPreset = &core.DynamicAppPresetConfig{
+			Enabled: true,
+			Target:  "direct",
+			Rules:   dpiRules,
+		}
+		// Also include currently installed preset apps directly so static WFP knows them at startup.
+		det := a.getDetectedZapretApps(false)
+		var detectedPaths []string
+		for _, r := range dpiRules {
+			if p := det[r.ID]; p != "" {
+				detectedPaths = append(detectedPaths, p)
+			}
+		}
+		if len(detectedPaths) > 0 {
+			cp.Apps = appendUniqueAppPaths(cp.Apps, detectedPaths)
+		}
+	}
+	return &cp
+}
+
 func (a *NexusApp) buildPolicyAndSecrets() (*core.PoolPolicy, string, error) {
 	snap := a.vault.Snapshot()
-	if len(snap.Pools) == 0 {
-		return nil, "", errors.New("нет настроенных VPN-пулов")
-	}
 	if err := os.MkdirAll(a.dataDir, 0755); err != nil {
 		return nil, "", err
+	}
+
+	zapretPol := a.buildZapretPolicySection(snap)
+	useVPN := snap.IsVPNEnabled() && len(snap.Pools) > 0
+	dpiEnabled := snap.Zapret != nil && snap.Zapret.Enabled
+
+	if !useVPN {
+		if !dpiEnabled {
+			if len(snap.Pools) == 0 {
+				return nil, "", errors.New("активация невозможна: введите VPN-ключ/подписку или включите DPI-Direct")
+			}
+			return nil, "", errors.New("активация невозможна: включите VPN или DPI-Direct")
+		}
+		if _, ok := a.readZapretMeta(); !ok {
+			return nil, "", errors.New("сначала скачайте компонент Zapret (Flowseal) в разделе DPI-Direct")
+		}
+		pol := &core.PoolPolicy{
+			DPIDirectOnly: true,
+			DomainRouting: snap.DomainRouting,
+			Zapret:        zapretPol,
+		}
+		if err := pol.Validate(); err != nil {
+			return nil, "", err
+		}
+		return pol, "", nil
 	}
 
 	var extraPools []core.VpnPoolSpec
 	var primaryTun core.TunConfig
 	var primaryApps, primarySvcs, primaryIPs []string
 	var primaryPort uint16
+	var primaryStrict bool
 	primaryDpapi := filepath.Join(a.dataDir, "pool1.dpapi")
 
 	sysWide := snap.IsSystemWide()
@@ -1211,26 +1731,8 @@ func (a *NexusApp) buildPolicyAndSecrets() (*core.PoolPolicy, string, error) {
 	}
 	_, wlPresetPaths := buildWhitelistAppViews(snap, a.getDetectedWhitelistApps(false), wlTarget)
 	directAppsMerged := append([]string(nil), snap.DirectApps...)
-	appendUniqueApp := func(dst []string, items []string) []string {
-		seen := make(map[string]bool, len(dst))
-		for _, x := range dst {
-			seen[strings.ToLower(filepath.Clean(x))] = true
-		}
-		for _, x := range items {
-			c := filepath.Clean(strings.TrimSpace(x))
-			if c == "" {
-				continue
-			}
-			k := strings.ToLower(c)
-			if !seen[k] {
-				seen[k] = true
-				dst = append(dst, c)
-			}
-		}
-		return dst
-	}
 	if wlTarget == "direct" && len(wlPresetPaths) > 0 {
-		directAppsMerged = appendUniqueApp(directAppsMerged, wlPresetPaths)
+		directAppsMerged = appendUniqueAppPaths(directAppsMerged, wlPresetPaths)
 	}
 
 	for i, p := range snap.Pools {
@@ -1239,7 +1741,7 @@ func (a *NexusApp) buildPolicyAndSecrets() (*core.PoolPolicy, string, error) {
 		}
 		poolApps := append([]string(nil), p.Apps...)
 		if strings.EqualFold(p.ID, wlTarget) && len(wlPresetPaths) > 0 {
-			poolApps = appendUniqueApp(poolApps, wlPresetPaths)
+			poolApps = appendUniqueAppPaths(poolApps, wlPresetPaths)
 		}
 		if len(poolApps) == 0 && len(p.Services) == 0 {
 			allowSystemWidePrimary := i == 0 && sysWide
@@ -1285,12 +1787,14 @@ func (a *NexusApp) buildPolicyAndSecrets() (*core.PoolPolicy, string, error) {
 			primaryIPs = ips
 			primaryPort = cfg.Port
 			primaryDpapi = dpPath
+			primaryStrict = p.StrictVPN
 		} else {
 			extraPools = append(extraPools, core.VpnPoolSpec{
 				ID:             p.ID,
 				DisplayName:    p.DisplayName,
 				Color:          p.Color,
 				ProtocolHint:   cfg.Protocol,
+				StrictVPN:      p.StrictVPN,
 				Tun:            tun,
 				Apps:           poolApps,
 				Services:       p.Services,
@@ -1310,54 +1814,12 @@ func (a *NexusApp) buildPolicyAndSecrets() (*core.PoolPolicy, string, error) {
 		CustomExes:  append([]string(nil), snap.WhitelistAppsCustom...),
 		Rules:       core.DefaultRussianAppRules(),
 	}
-	var zapretPol *core.ZapretPolicyConfig
-	if snap.Zapret != nil {
-		cp := *snap.Zapret
-		cp.InstallDir = a.zapretDir()
-		cp.Apps = append([]string(nil), snap.Zapret.Apps...)
-		cp.ProbeTestURLs = append([]string(nil), snap.Zapret.ProbeTestURLs...)
-
-		// Attach dynamic path-independent desktop app rules (Discord, YouTube Music, FreeTube)
-		// matching whichever built-in DPI-Direct presets are currently enabled.
-		ytPresetOn, dcPresetOn := false, false
-		if snap.DomainRouting != nil {
-			for _, g := range snap.DomainRouting.Groups {
-				if !g.Enabled || !strings.EqualFold(g.Target, core.TargetDPIDirect) {
-					continue
-				}
-				if strings.EqualFold(g.ID, core.BuiltInDPIYouTubeGroupID) {
-					ytPresetOn = true
-				}
-				if strings.EqualFold(g.ID, core.BuiltInDPIDiscordGroupID) {
-					dcPresetOn = true
-				}
-			}
-		}
-		dpiRules := core.DefaultZapretAppRules(ytPresetOn, dcPresetOn)
-		if len(dpiRules) > 0 {
-			cp.AppPreset = &core.DynamicAppPresetConfig{
-				Enabled: true,
-				Target:  "direct",
-				Rules:   dpiRules,
-			}
-			// Also include currently installed preset apps directly so static WFP knows them at startup.
-			det := a.getDetectedZapretApps(false)
-			var detectedPaths []string
-			for _, r := range dpiRules {
-				if p := det[r.ID]; p != "" {
-					detectedPaths = append(detectedPaths, p)
-				}
-			}
-			if len(detectedPaths) > 0 {
-				cp.Apps = appendUniqueApp(cp.Apps, detectedPaths)
-			}
-		}
-		zapretPol = &cp
-	}
 	pol := &core.PoolPolicy{
-		Tun:               primaryTun,
-		SystemWideDefault: sysWide,
-		Pool1Apps:         primaryApps,
+		Tun:                        primaryTun,
+		SystemWideDefault:          sysWide,
+		SystemWideStrictKillSwitch: snap.SystemWideStrictKillSwitch,
+		Pool1StrictVPN:             primaryStrict,
+		Pool1Apps:                  primaryApps,
 		Pool1Services:     primarySvcs,
 		Pool2Apps:         directAppsMerged,
 		ExtraPools:        extraPools,
@@ -1385,6 +1847,7 @@ func (a *NexusApp) resolveBin(name string) string {
 }
 
 func (a *NexusApp) stageRuntimeBinaries() error {
+	cleanupStaleOldFiles(a.dataDir)
 	reqFiles := []string{
 		"snc-service.exe", "xray.exe", "wintun.dll",
 		"snc-env-guard.dll", "snc-env-guard-x64.dll", "snc-env-guard-x86.dll",
@@ -1420,10 +1883,7 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 	if !a.IsElevated() {
 		return a.GetDashboardState(), errors.New("для управления службой и WFP требуются права Администратора")
 	}
-	if len(a.vault.Snapshot().Pools) == 0 {
-		return a.GetDashboardState(), errors.New("активация невозможна: сначала создайте хотя бы один VPN-пул")
-	}
-	a.addLog("Применение политики пулов и запуск SNCNetworkController...")
+	a.addLog("Применение политики и запуск SNCNetworkController...")
 	if err := a.stageRuntimeBinaries(); err != nil {
 		a.lastErr = err.Error()
 		return a.GetDashboardState(), err
@@ -1440,7 +1900,11 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 		return a.GetDashboardState(), err
 	}
 	svcExe := a.resolveBin("snc-service.exe")
-	if out, err := runHiddenTimeout(25*time.Second, svcExe, "--mode=validate-config", "--policy="+polPath, "--vless-dpapi-file="+primaryDpapi); err != nil {
+	valArgs := []string{"--mode=validate-config", "--policy=" + polPath}
+	if primaryDpapi != "" {
+		valArgs = append(valArgs, "--vless-dpapi-file="+primaryDpapi)
+	}
+	if out, err := runHiddenTimeout(25*time.Second, svcExe, valArgs...); err != nil {
 		msg := sanitizeLogMessage(out, a.sensIPs)
 		a.lastErr = "ошибка валидации конфигурации: " + msg
 		a.addLog(a.lastErr)
@@ -1450,7 +1914,11 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 	if exists, _ := queryWinService(sncServiceName); exists {
 		_, _ = runHiddenTimeout(20*time.Second, svcExe, "--mode=uninstall")
 	}
-	if out, err := runHiddenTimeout(15*time.Second, svcExe, "--mode=install", "--policy="+polPath, "--vless-dpapi-file="+primaryDpapi); err != nil {
+	instArgs := []string{"--mode=install", "--policy=" + polPath}
+	if primaryDpapi != "" {
+		instArgs = append(instArgs, "--vless-dpapi-file="+primaryDpapi)
+	}
+	if out, err := runHiddenTimeout(15*time.Second, svcExe, instArgs...); err != nil {
 		msg := sanitizeLogMessage(out, a.sensIPs)
 		a.lastErr = msg
 		return a.GetDashboardState(), fmt.Errorf("install службы: %s", msg)
@@ -1465,7 +1933,16 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 	_ = a.vault.saveLocked()
 	a.vault.mu.Unlock()
 	a.lastErr = ""
-	a.addLog("Служба SNCNetworkController запущена, пулы и WFP-барьеры активны")
+	if pol.IsDPIDirectOnly() {
+		a.addLog("Служба SNCNetworkController запущена в режиме «Только DPI-Direct» (без VPN и без WFP-барьеров)")
+	} else if pol.HasZapretActive() {
+		a.addLog("Служба SNCNetworkController запущена: VPN-пулы + DPI-Direct (Zapret) активны")
+	} else {
+		a.addLog("Служба SNCNetworkController запущена, пулы и WFP-барьеры активны")
+	}
+	if stale := a.detectStaleShieldProcesses(); len(stale) > 0 {
+		a.addLog("Внимание: обнаружены процессы со старой версией модуля snc-env-guard (" + strings.Join(stale, ", ") + ") — полностью закройте и заново откройте их для обновления изоляции")
+	}
 	return a.GetDashboardState(), nil
 }
 
@@ -1515,6 +1992,7 @@ func (a *NexusApp) DeactivateClient() (DashboardState, error) {
 
 	killed := terminateManagedTransportWorkers(a.dataDir, a.binDir)
 	_, _ = runHiddenTimeout(5*time.Second, "taskkill.exe", "/F", "/IM", "winws.exe")
+	_, _ = runHiddenTimeout(5*time.Second, "taskkill.exe", "/F", "/IM", "winws2.exe")
 	_, _ = runHiddenTimeout(5*time.Second, "sc.exe", "stop", "WinDivert")
 	_, _ = runHiddenTimeout(5*time.Second, "sc.exe", "delete", "WinDivert")
 
@@ -1779,31 +2257,231 @@ func readClipboardText() (string, error) {
 	return strings.TrimSpace(windows.UTF16ToString(buf)), nil
 }
 
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func readClientPESizeOfImage(path string) (uint32, bool) {
+	if strings.TrimSpace(path) == "" {
+		return 0, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+
+	var dos [64]byte
+	if _, err := f.ReadAt(dos[:], 0); err != nil {
+		return 0, false
+	}
+	if dos[0] != 'M' || dos[1] != 'Z' {
+		return 0, false
+	}
+	peOff := int64(binary.LittleEndian.Uint32(dos[0x3C:0x40]))
+	if peOff <= 0 || peOff > 1024*1024 {
+		return 0, false
+	}
+	var hdr [24 + 64]byte
+	if _, err := f.ReadAt(hdr[:], peOff); err != nil {
+		return 0, false
+	}
+	if hdr[0] != 'P' || hdr[1] != 'E' || hdr[2] != 0 || hdr[3] != 0 {
+		return 0, false
+	}
+	optMagic := binary.LittleEndian.Uint16(hdr[24:26])
+	if optMagic != 0x10B && optMagic != 0x20B {
+		return 0, false
+	}
+	soi := binary.LittleEndian.Uint32(hdr[24+56 : 24+60])
+	if soi == 0 {
+		return 0, false
+	}
+	return soi, true
+}
+
+func (a *NexusApp) expectedShieldSizeOfImage(isX86 bool) (uint32, bool) {
+	names := []string{"snc-env-guard-x64.dll", "snc-env-guard.dll"}
+	if isX86 {
+		names = []string{"snc-env-guard-x86.dll"}
+	}
+	for _, dir := range []string{a.dataDir, a.binDir} {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		for _, n := range names {
+			if soi, ok := readClientPESizeOfImage(filepath.Join(dir, n)); ok {
+				return soi, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// detectStaleShieldProcesses scans running processes in read-only mode for any mapped
+// snc-env-guard*.dll loaded from an .old. path or whose SizeOfImage mismatches disk.
+func (a *NexusApp) detectStaleShieldProcesses() []string {
+	soi64, has64 := a.expectedShieldSizeOfImage(false)
+	soi86, has86 := a.expectedShieldSizeOfImage(true)
+	if !has64 && !has86 {
+		return nil
+	}
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if windows.Process32First(snap, &pe) != nil {
+		return nil
+	}
+	selfPID := uint32(os.Getpid())
+	seen := make(map[string]bool)
+	var out []string
+	for {
+		pid := pe.ProcessID
+		if pid > 4 && pid != selfPID {
+			mSnap, mErr := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPMODULE|windows.TH32CS_SNAPMODULE32, pid)
+			if mErr == nil {
+				var me windows.ModuleEntry32
+				me.Size = uint32(unsafe.Sizeof(me))
+				if windows.Module32First(mSnap, &me) == nil {
+					for {
+						mod := strings.ToLower(windows.UTF16ToString(me.Module[:]))
+						if strings.HasPrefix(mod, "snc-env-guard") {
+							exePath := strings.ToLower(windows.UTF16ToString(me.ExePath[:]))
+							stale := strings.Contains(exePath, ".old.")
+							if !stale {
+								if strings.Contains(mod, "x86") {
+									if has86 && me.ModBaseSize != soi86 {
+										stale = true
+									}
+								} else if has64 && me.ModBaseSize != soi64 {
+									stale = true
+								}
+							}
+							if stale {
+								procName := windows.UTF16ToString(pe.ExeFile[:])
+								k := strings.ToLower(procName)
+								if procName != "" && !seen[k] {
+									seen[k] = true
+									out = append(out, procName)
+								}
+							}
+							break
+						}
+						if windows.Module32Next(mSnap, &me) != nil {
+							break
+						}
+					}
+				}
+				_ = windows.CloseHandle(mSnap)
+			}
+		}
+		if windows.Process32Next(snap, &pe) != nil {
+			break
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cleanupStaleOldFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.Contains(name, ".old.") || strings.Contains(name, ".tmp.") {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func scheduleDeleteOnReboot(path string) {
+	if p, err := windows.UTF16PtrFromString(path); err == nil {
+		_ = windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+	}
+}
+
 func copyFileIfChanged(src, dst string) error {
 	sInfo, err := os.Stat(src)
 	if err != nil {
 		return err
 	}
-	if dInfo, dErr := os.Stat(dst); dErr == nil && dInfo.Size() == sInfo.Size() && dInfo.ModTime().Equal(sInfo.ModTime()) {
-		return nil
+	if dInfo, dErr := os.Stat(dst); dErr == nil && dInfo.Size() == sInfo.Size() {
+		if dInfo.ModTime().Equal(sInfo.ModTime()) {
+			return nil
+		}
+		if sh, err1 := fileSHA256(src); err1 == nil {
+			if dh, err2 := fileSHA256(dst); err2 == nil && sh == dh {
+				// Identical payload (e.g. locked DLL after setup reinstall): skip write completely.
+				return nil
+			}
+		}
 	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
-	if err != nil {
-		return err
-	}
-	_, cErr := io.Copy(out, in)
-	clErr := out.Close()
-	if cErr != nil {
-		return cErr
-	}
-	if clErr != nil {
+
+	writeToPath := func(targetPath string) error {
+		in, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+		if err != nil {
+			return err
+		}
+		_, cErr := io.Copy(out, in)
+		clErr := out.Close()
+		if cErr != nil {
+			return cErr
+		}
 		return clErr
 	}
+
+	directErr := writeToPath(dst)
+	if directErr == nil {
+		_ = os.Chtimes(dst, sInfo.ModTime(), sInfo.ModTime())
+		return nil
+	}
+
+	// If dst is mapped/locked by another running process (e.g., snc-env-guard*.dll),
+	// stage into a temp file and hot-swap by renaming the locked file aside.
+	if _, statErr := os.Stat(dst); statErr != nil {
+		return directErr
+	}
+	stamp := time.Now().UnixNano()
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", dst, os.Getpid(), stamp)
+	if err := writeToPath(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return directErr
+	}
+	oldPath := fmt.Sprintf("%s.old.%d", dst, stamp)
+	if err := os.Rename(dst, oldPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return directErr
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Rename(oldPath, dst)
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	scheduleDeleteOnReboot(oldPath)
 	_ = os.Chtimes(dst, sInfo.ModTime(), sInfo.ModTime())
 	return nil
 }

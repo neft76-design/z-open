@@ -87,7 +87,7 @@ func TestInstallerWindowCreatesAllChildControls(t *testing.T) {
 	globalUI = u
 	defer func() { globalUI = prev }()
 
-	clsName, _ := windows.UTF16PtrFromString("SNCNexusSetupTestHiddenWnd")
+	clsName, _ := windows.UTF16PtrFromString("ZOpenSetupTestHiddenWnd")
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		lpfnWndProc:   syscall.NewCallback(setupWndProc),

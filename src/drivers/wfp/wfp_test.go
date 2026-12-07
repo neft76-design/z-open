@@ -128,4 +128,8 @@ func TestWFPLoopbackAndLocalAddressConstants(t *testing.T) {
 	if FWPM_CONDITION_FLAGS.Data1 != 0x632ce23b {
 		t.Fatalf("unexpected FWPM_CONDITION_FLAGS GUID: %+v", FWPM_CONDITION_FLAGS)
 	}
+	// Ensure IPv6 DNS port-53 block weight strictly dominates local IPv6 permit weight (fe80::/10).
+	if weightXrayPermit <= weightGlobalSafePermit {
+		t.Fatalf("expected weightXrayPermit (%d) > weightGlobalSafePermit (%d) for IPv6 DNS block", weightXrayPermit, weightGlobalSafePermit)
+	}
 }

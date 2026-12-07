@@ -100,7 +100,7 @@ export default function AboutPanel({ state, notify, refreshState, setTab }) {
                 {about?.app_name || 'Z Open'}
               </h2>
               <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/40 text-cyan-200">
-                v{about?.version || state?.app_version || '1.0.0'}
+                v{about?.version || state?.app_version || '1.0.1'}
               </span>
               <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-slate-300">
                 {about?.platform || 'windows/amd64'}
@@ -171,7 +171,7 @@ export default function AboutPanel({ state, notify, refreshState, setTab }) {
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-slate-400">Установленная версия:</span>
-              <span className="font-mono font-semibold text-white">v{upd.current_version || about?.version || '1.0.0'}</span>
+              <span className="font-mono font-semibold text-white">v{upd.current_version || about?.version || '1.0.1'}</span>
               {upd.latest_version && (
                 <>
                   <span className="text-slate-600">·</span>

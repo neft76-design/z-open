@@ -32,6 +32,7 @@ function useElapsedSeconds(active) {
 
 export function KillSwitchHeaderPill({ killSwitch, demoTriggered, onClick }) {
   const realTriggered = Boolean(killSwitch?.triggered)
+  const isDegraded = !demoTriggered && killSwitch?.mode === 'degraded'
   const isTriggered = realTriggered || Boolean(demoTriggered)
   const isDemoOnly = Boolean(demoTriggered) && !realTriggered
   const elapsed = useElapsedSeconds(isTriggered)
@@ -44,14 +45,22 @@ export function KillSwitchHeaderPill({ killSwitch, demoTriggered, onClick }) {
         type="button"
         onClick={onClick}
         title={killSwitch?.reason || 'Сработал WFP Kill-Switch — утечка трафика заблокирована'}
-        className="relative px-3 py-1.5 rounded-xl bg-rose-500/20 border border-rose-400/70 text-rose-100 text-[11px] font-mono font-bold flex items-center gap-2 shadow-[0_0_20px_rgba(244,63,94,0.38)] hover:bg-rose-500/30 transition overflow-visible shrink-0"
+        className={`relative px-3 py-1.5 rounded-xl border text-[11px] font-mono font-bold flex items-center gap-2 transition overflow-visible shrink-0 ${
+          isDegraded
+            ? 'bg-amber-500/20 border-amber-400/70 text-amber-100 shadow-[0_0_20px_rgba(245,158,11,0.35)] hover:bg-amber-500/30'
+            : 'bg-rose-500/20 border-rose-400/70 text-rose-100 shadow-[0_0_20px_rgba(244,63,94,0.38)] hover:bg-rose-500/30'
+        }`}
       >
         <span className="relative flex items-center justify-center w-4 h-4">
-          <span className="absolute inset-0 rounded-full bg-rose-500/50 ks-pulse-wave" />
-          <ShieldAlert className="w-4 h-4 text-rose-300 relative z-10 animate-pulse" />
+          <span className={`absolute inset-0 rounded-full ks-pulse-wave ${isDegraded ? 'bg-amber-500/50' : 'bg-rose-500/50'}`} />
+          <ShieldAlert className={`w-4 h-4 relative z-10 animate-pulse ${isDegraded ? 'text-amber-300' : 'text-rose-300'}`} />
         </span>
-        <span>KILL-SWITCH СРАБОТАЛ</span>
-        <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-400/40 text-[10px] text-rose-200">
+        <span>{isDegraded ? 'СБОЙ ТУННЕЛЯ' : 'KILL-SWITCH СРАБОТАЛ'}</span>
+        <span className={`px-1.5 py-0.5 rounded border text-[10px] ${
+          isDegraded
+            ? 'bg-amber-950/80 border-amber-400/40 text-amber-200'
+            : 'bg-rose-950/80 border-rose-400/40 text-rose-200'
+        }`}>
           {formatDurationMMSS(elapsed)}
         </span>
         {isDemoOnly && (
@@ -103,6 +112,7 @@ export function KillSwitchAlertBanner({
 }) {
   const ks = state?.kill_switch || {}
   const realTriggered = Boolean(ks.triggered)
+  const isDegraded = !demoTriggered && ks.mode === 'degraded'
   const visible = realTriggered || Boolean(demoTriggered)
   const isDemoOnly = Boolean(demoTriggered) && !realTriggered
   const elapsed = useElapsedSeconds(visible)
@@ -115,7 +125,9 @@ export function KillSwitchAlertBanner({
 
   const headline = isDemoOnly
     ? 'ДЕМО-СРАБАТЫВАНИЕ WFP KILL-SWITCH — УТЕЧКА ТРАФИКА ЗАБЛОКИРОВАНА'
-    : 'СРАБОТАЛ WFP KILL-SWITCH — УТЕЧКА ТРАФИКА ЗАБЛОКИРОВАНА'
+    : isDegraded
+      ? 'СБОЙ ТУННЕЛЯ — АКТИВИРОВАНА БЛОКИРОВКА УТЕЧКИ WFP'
+      : 'СРАБОТАЛ WFP KILL-SWITCH — УТЕЧКА ТРАФИКА ЗАБЛОКИРОВАНА'
 
   const reason = realTriggered
     ? ks.reason
@@ -125,25 +137,33 @@ export function KillSwitchAlertBanner({
   const persistCount = ks.persist_filters ?? state?.wfp?.persistent_filters ?? 0
 
   return (
-    <div className="relative overflow-hidden border-b border-rose-500/60 bg-gradient-to-r from-rose-950/90 via-[#1f0a17]/95 to-rose-950/90 px-5 py-2.5 ks-banner-glow shrink-0">
+    <div className={`relative overflow-hidden border-b px-5 py-2.5 ks-banner-glow shrink-0 ${
+      isDegraded
+        ? 'border-amber-500/60 bg-gradient-to-r from-amber-950/85 via-[#26140a]/95 to-rose-950/90'
+        : 'border-rose-500/60 bg-gradient-to-r from-rose-950/90 via-[#1f0a17]/95 to-rose-950/90'
+    }`}>
       {/* Animated top laser scanline */}
-      <div className="pointer-events-none absolute top-0 left-0 right-0 h-[2px] bg-rose-500/20 overflow-hidden">
-        <div className="w-1/3 h-full bg-gradient-to-r from-transparent via-rose-300 to-transparent ks-scanline" />
+      <div className={`pointer-events-none absolute top-0 left-0 right-0 h-[2px] overflow-hidden ${isDegraded ? 'bg-amber-500/20' : 'bg-rose-500/20'}`}>
+        <div className={`w-1/3 h-full bg-gradient-to-r from-transparent ${isDegraded ? 'via-amber-300' : 'via-rose-300'} to-transparent ks-scanline`} />
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3.5 min-w-0">
           {/* Pulsing Radar Shield-Lock Orb */}
           <div className="relative w-10 h-10 shrink-0 flex items-center justify-center">
-            <span className="absolute inset-0 rounded-full border border-rose-400/70 bg-rose-500/20 ks-pulse-wave" />
-            <span className="relative z-10 w-9 h-9 rounded-xl bg-rose-500/25 border border-rose-400/65 flex items-center justify-center shadow-lg shadow-rose-500/25">
-              <ShieldAlert className="w-5 h-5 text-rose-200 animate-pulse" />
+            <span className={`absolute inset-0 rounded-full border ks-pulse-wave ${
+              isDegraded ? 'border-amber-400/70 bg-amber-500/20' : 'border-rose-400/70 bg-rose-500/20'
+            }`} />
+            <span className={`relative z-10 w-9 h-9 rounded-xl border flex items-center justify-center shadow-lg ${
+              isDegraded ? 'bg-amber-500/25 border-amber-400/65 shadow-amber-500/25' : 'bg-rose-500/25 border-rose-400/65 shadow-rose-500/25'
+            }`}>
+              <ShieldAlert className={`w-5 h-5 animate-pulse ${isDegraded ? 'text-amber-200' : 'text-rose-200'}`} />
             </span>
           </div>
 
           <div className="min-w-0 space-y-0.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs sm:text-sm font-bold tracking-wide text-rose-100">
+              <span className={`text-xs sm:text-sm font-bold tracking-wide ${isDegraded ? 'text-amber-100' : 'text-rose-100'}`}>
                 {headline}
               </span>
               <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-rose-900/80 border border-rose-400/50 text-rose-200">

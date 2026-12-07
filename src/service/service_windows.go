@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/vital/snc/core"
 	"github.com/vital/snc/drivers/wfp"
@@ -63,7 +63,11 @@ func (s *sncService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
 				cancel()
-				<-errCh
+				select {
+				case <-errCh:
+				case <-time.After(12 * time.Second):
+					log.Printf("warn: controller shutdown exceeded 12s; forcing SERVICE_STOPPED")
+				}
 				changes <- svc.Status{State: svc.Stopped}
 				return false, 0
 			default:
@@ -77,17 +81,35 @@ type poolWorker struct {
 	slot     int
 	spec     core.VpnPoolSpec
 	outbound *core.VPNOutboundConfig
-	cfgJSON  []byte
 	localIP  string
 	runner   *xray.Runner
 
-	mu      sync.Mutex
-	paused  bool
-	up      bool
-	ifIndex int
-	luid    uint64
-	xrayPID uint32
-	notify  chan struct{}
+	mu               sync.Mutex
+	cfgJSON          []byte
+	paused           bool
+	up               bool
+	ifIndex          int
+	luid             uint64
+	xrayPID          uint32
+	reachable        bool
+	degraded         bool
+	latencyMs        int
+	healthErr        string
+	lastCheckedAt    string
+	restartRequested bool
+	notify           chan struct{}
+}
+
+func (w *poolWorker) getCfgJSON() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.cfgJSON...)
+}
+
+func (w *poolWorker) setCfgJSON(cfg []byte) {
+	w.mu.Lock()
+	w.cfgJSON = append([]byte(nil), cfg...)
+	w.mu.Unlock()
 }
 
 func (w *poolWorker) setPaused(p bool) {
@@ -98,6 +120,27 @@ func (w *poolWorker) setPaused(p bool) {
 	case w.notify <- struct{}{}:
 	default:
 	}
+}
+
+func (w *poolWorker) requestRestart(reason string) {
+	w.mu.Lock()
+	w.restartRequested = true
+	if strings.TrimSpace(reason) != "" {
+		w.healthErr = reason
+	}
+	w.mu.Unlock()
+	select {
+	case w.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *poolWorker) takeRestartRequested() bool {
+	w.mu.Lock()
+	req := w.restartRequested
+	w.restartRequested = false
+	w.mu.Unlock()
+	return req
 }
 
 func (w *poolWorker) isPaused() bool {
@@ -112,23 +155,49 @@ func (w *poolWorker) setRuntime(up bool, ifIndex int, luid uint64, pid uint32) {
 	w.ifIndex = ifIndex
 	w.luid = luid
 	w.xrayPID = pid
+	if up {
+		w.reachable = true
+		w.degraded = false
+		w.healthErr = ""
+	} else {
+		w.reachable = false
+		w.degraded = false
+		w.latencyMs = 0
+	}
+	w.mu.Unlock()
+}
+
+func (w *poolWorker) setHealth(reachable, degraded bool, latencyMs int, errMsg string) {
+	w.mu.Lock()
+	w.reachable = reachable
+	w.degraded = degraded
+	w.latencyMs = latencyMs
+	w.healthErr = errMsg
+	w.lastCheckedAt = time.Now().Format("15:04:05")
 	w.mu.Unlock()
 }
 
 func (w *poolWorker) snapshot() PoolRuntimeStatus {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	st := PoolRuntimeStatus{
-		ID:      w.spec.ID,
-		TunName: w.spec.Tun.Name,
-		LocalIP: w.localIP,
-		Up:      w.up,
-		Paused:  w.paused,
-		IfIndex: w.ifIndex,
-		XrayPID: w.xrayPID,
+		ID:            w.spec.ID,
+		TunName:       w.spec.Tun.Name,
+		LocalIP:       w.localIP,
+		Up:            w.up,
+		Paused:        w.paused,
+		IfIndex:       w.ifIndex,
+		XrayPID:       w.xrayPID,
+		Reachable:     w.reachable,
+		Degraded:      w.degraded,
+		LatencyMs:     w.latencyMs,
+		HealthError:   w.healthErr,
+		LastCheckedAt: w.lastCheckedAt,
 	}
-	if w.up && w.luid != 0 {
-		tx, rx := queryIfOctets(w.luid)
+	luid := w.luid
+	up := w.up
+	w.mu.Unlock()
+	if up && luid != 0 {
+		tx, rx := xray.QueryInterfaceOctets(luid)
 		st.TxBytes = tx
 		st.RxBytes = rx
 	}
@@ -298,6 +367,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 	}
 	zapretMgr := NewZapretManager(pol, physIdx, allVpnIPs)
 
+	uplinkTr := newUplinkTracker(uplink)
 	workers := make([]*poolWorker, len(pools))
 	for i, pool := range pools {
 		cfgJSON, runner, err := buildPoolEngineAndConfig(pol, pool, outbounds[i], uplinkName)
@@ -307,6 +377,14 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		if _, err := runner.ValidateConfig(ctx, cfgJSON); err != nil {
 			return fmt.Errorf("pool %s validate config: %w", pool.ID, err)
 		}
+		poolIDForLog := pool.ID
+		runner.SetLogCallback(func(line string) {
+			trimmed := redactServiceLine(line, allVpnIPs)
+			if strings.TrimSpace(trimmed) == "" {
+				return
+			}
+			log.Printf("engine[%s]: %s", poolIDForLog, trimmed)
+		})
 		lip, err := pool.Tun.LocalIP()
 		if err != nil {
 			return err
@@ -349,8 +427,10 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		for _, w := range workers {
 			_ = w.runner.Stop()
 		}
-		if pol.SystemWideDefault && uplink != nil {
-			xray.CleanupSystemWideBypassRoutes(uplink, allVpnIPs)
+		if pol.SystemWideDefault {
+			if curUp := uplinkTr.Get(); curUp != nil {
+				xray.CleanupSystemWideBypassRoutes(curUp, allVpnIPs)
+			}
 		}
 	}()
 
@@ -360,12 +440,18 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		}
 	}
 
+	healthMon := NewNetworkHealthMonitor(pol, workers, uplinkTr, allVpnIPs)
+
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	var bgWg sync.WaitGroup
-	bgWg.Add(2)
+	bgWg.Add(3)
 	go func() {
 		defer bgWg.Done()
 		NewProcessWatcher(pol, dllPath, pub, wfpMgr).Run(watchCtx)
+	}()
+	go func() {
+		defer bgWg.Done()
+		healthMon.Run(watchCtx)
 	}()
 
 	ipcHandler := func(req ControlRequest) ControlResponse {
@@ -374,7 +460,9 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		}
 		switch strings.ToLower(strings.TrimSpace(req.Cmd)) {
 		case "", "status":
-			return buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp := buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp.Health = healthMon.Snapshot()
+			return resp
 		case "stop-pool":
 			w := findWorkerByID(workers, req.PoolID)
 			if w == nil {
@@ -389,7 +477,9 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			return buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp := buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp.Health = healthMon.Snapshot()
+			return resp
 		case "start-pool":
 			w := findWorkerByID(workers, req.PoolID)
 			if w == nil {
@@ -403,7 +493,9 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 				}
 				time.Sleep(150 * time.Millisecond)
 			}
-			return buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp := buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp.Health = healthMon.Snapshot()
+			return resp
 		default:
 			return ControlResponse{OK: false, Error: fmt.Sprintf("unsupported control command %q", req.Cmd)}
 		}
@@ -421,7 +513,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		poolWg.Add(1)
 		go func() {
 			defer poolWg.Done()
-			runPoolWorker(ctx, pol, worker, wfpMgr, pub, uplink, allVpnIPs)
+			runPoolWorker(ctx, pol, worker, wfpMgr, pub, uplinkTr, zapretMgr, healthMon, allVpnIPs)
 		}()
 	}
 
@@ -431,7 +523,30 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 	return nil
 }
 
-func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfpMgr *wfp.Manager, pub *SharedStatePublisher, uplink *xray.UplinkInterface, allVpnIPs []string) {
+func refreshWorkerUplinkBinding(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, pub *SharedStatePublisher, uplinkTr *uplinkTracker, zapretMgr *ZapretManager, allVpnIPs []string) (changed bool, live *xray.UplinkInterface) {
+	live, err := xray.DetectPhysicalUplink()
+	if err != nil || live == nil {
+		return false, nil
+	}
+	prev := uplinkTr.Get()
+	if prev != nil && prev.Index == live.Index && prev.GatewayIP == live.GatewayIP && strings.EqualFold(prev.Name, live.Name) {
+		return false, live
+	}
+	if prev != nil {
+		xray.CleanupSystemWideBypassRoutes(prev, allVpnIPs)
+	}
+	uplinkTr.Set(live)
+	pub.SetPhysicalUplink(uint32(live.Index))
+	if zapretMgr != nil {
+		zapretMgr.UpdatePhysicalUplink(live.Index)
+	}
+	if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, live.Name); bErr == nil {
+		w.setCfgJSON(cfgJSON)
+	}
+	return true, live
+}
+
+func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfpMgr *wfp.Manager, pub *SharedStatePublisher, uplinkTr *uplinkTracker, zapretMgr *ZapretManager, healthMon *NetworkHealthMonitor, allVpnIPs []string) {
 	cleanup := func() {
 		w.setRuntime(false, 0, 0, 0)
 		pub.ClearPoolState(w.slot, pol)
@@ -454,7 +569,22 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 			}
 		}
 
-		tunInfo, err := w.runner.Start(ctx, w.cfgJSON, w.spec.Tun.Name, 15*time.Second)
+		curUplink := uplinkTr.Get()
+		if pol.SystemWideDefault && w.slot == 0 && curUplink == nil {
+			if waited, _ := detectPhysicalUplinkWithRetry(ctx, false); waited != nil {
+				uplinkTr.Set(waited)
+				pub.SetPhysicalUplink(uint32(waited.Index))
+				if zapretMgr != nil {
+					zapretMgr.UpdatePhysicalUplink(waited.Index)
+				}
+				if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, waited.Name); bErr == nil {
+					w.setCfgJSON(cfgJSON)
+				}
+				curUplink = waited
+			}
+		}
+
+		tunInfo, err := w.runner.Start(ctx, w.getCfgJSON(), w.spec.Tun.Name, 15*time.Second)
 		if err != nil {
 			if ctx.Err() != nil {
 				cleanup()
@@ -473,7 +603,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 
 		var routeErr error
 		if pol.SystemWideDefault && w.slot == 0 {
-			routeErr = xray.ConfigureSystemWideTunRouting(tunInfo, uplink, allVpnIPs)
+			routeErr = xray.ConfigureSystemWideTunRouting(tunInfo, curUplink, allVpnIPs)
 		} else {
 			routeErr = xray.ConfigureIsolatedTunRouting(tunInfo, w.spec.Tun.Metric)
 		}
@@ -516,6 +646,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 			}
 		}
 		w.setRuntime(true, tunInfo.Index, tunInfo.LUID, xpid)
+		_ = w.takeRestartRequested()
 		if err := pub.PublishPoolState(w.slot, w.localIP, tunInfo.Index, xpid, pol); err != nil {
 			log.Printf("warn: pool %s publish live state failed: %v", w.spec.ID, err)
 		}
@@ -529,6 +660,8 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 
 		ticker := time.NewTicker(1 * time.Second)
 		healthy := true
+		lastTick := time.Now()
+		ticks := 0
 		for healthy {
 			select {
 			case <-ctx.Done():
@@ -539,9 +672,37 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 				if w.isPaused() {
 					log.Printf("pool %s paused via admin IPC; revoking TUN permits (fail-closed)", w.spec.ID)
 					healthy = false
+				} else if w.takeRestartRequested() {
+					log.Printf("pool %s health watchdog triggered clean restart", w.spec.ID)
+					healthy = false
 				}
-			case <-ticker.C:
+			case now := <-ticker.C:
+				ticks++
+				if now.Sub(lastTick) > 15*time.Second {
+					log.Printf("pool %s detected Windows sleep/resume gap (%v); refreshing uplink & reconnecting", w.spec.ID, now.Sub(lastTick).Round(time.Second))
+					if pol.SystemWideDefault && w.slot == 0 {
+						waitDeadline := time.Now().Add(8 * time.Second)
+						for time.Now().Before(waitDeadline) {
+							if _, liveUp := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, zapretMgr, allVpnIPs); liveUp != nil {
+								break
+							}
+							time.Sleep(500 * time.Millisecond)
+						}
+					}
+					if healthMon != nil {
+						healthMon.RecordHeal("восстановление после сна Windows")
+					}
+					healthy = false
+					break
+				}
+				lastTick = now
+
 				if w.isPaused() {
+					healthy = false
+					break
+				}
+				if w.takeRestartRequested() {
+					log.Printf("pool %s health watchdog triggered clean restart", w.spec.ID)
 					healthy = false
 					break
 				}
@@ -554,6 +715,35 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 					log.Printf("pool %s TUN %s unavailable (%v); revoking TUN permits (fail-closed)", w.spec.ID, w.spec.Tun.Name, err)
 					healthy = false
 					break
+				}
+				if pol.SystemWideDefault && w.slot == 0 && ticks%3 == 0 {
+					changed, liveUp := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, zapretMgr, allVpnIPs)
+					if changed && liveUp != nil {
+						log.Printf("pool %s physical uplink changed to %q (ifIndex=%d, gw=%s); reconnecting cleanly", w.spec.ID, liveUp.Name, liveUp.Index, liveUp.GatewayIP)
+						if healthMon != nil {
+							healthMon.RecordHeal("смена физического адаптера: " + liveUp.Name)
+						}
+						healthy = false
+						break
+					}
+					if liveUp != nil {
+						if !xray.HasBypassHostRoutes(liveUp, allVpnIPs) {
+							log.Printf("pool %s detected missing /32 bypass routes on %q; restoring automatically", w.spec.ID, liveUp.Name)
+							if err := xray.EnsureSystemWideBypassRoutes(liveUp, allVpnIPs); err != nil {
+								log.Printf("warn: restore /32 bypass routes failed: %v", err)
+							} else if healthMon != nil {
+								healthMon.RecordHeal("восстановлены /32-маршруты аплинка")
+							}
+						}
+						if !xray.HasSystemWideSplitRoutes(tunInfo.Index) {
+							log.Printf("pool %s detected missing split-default TUN routes; restoring automatically", w.spec.ID)
+							if err := xray.EnsureSystemWideSplitRoutes(tunInfo); err != nil {
+								log.Printf("warn: restore TUN split-default routes failed: %v", err)
+							} else if healthMon != nil {
+								healthMon.RecordHeal("восстановлены маршруты 0.0.0.0/1 на TUN")
+							}
+						}
+					}
 				}
 			}
 		}
@@ -594,70 +784,40 @@ func buildControlStatus(workers []*poolWorker, wfpMgr *wfp.Manager, zapretMgr *Z
 	return resp
 }
 
-var (
-	iphlpapiMod      = windows.NewLazySystemDLL("iphlpapi.dll")
-	procGetIfEntry2  = iphlpapiMod.NewProc("GetIfEntry2")
-)
+// IPC status types are defined in github.com/vital/snc/ipc.
 
-// mibIfRow2 matches Windows amd64 MIB_IF_ROW2 (netioapi.h, 1352 bytes):
-// InOctets at offset 1208, OutOctets at offset 1280.
-type mibIfRow2 struct {
-	InterfaceLuid               uint64
-	InterfaceIndex              uint32
-	InterfaceGuid               [16]byte
-	Alias                       [257]uint16
-	Description                 [257]uint16
-	PhysicalAddressLength       uint32
-	PhysicalAddress             [32]byte
-	PermanentPhysicalAddress    [32]byte
-	Mtu                         uint32
-	Type                        uint32
-	TunnelType                  int32
-	MediaType                   int32
-	PhysicalMediumType          int32
-	AccessType                  int32
-	DirectionType               int32
-	InterfaceAndOperStatusFlags uint32
-	OperStatus                  int32
-	AdminStatus                 int32
-	MediaConnectState           int32
-	NetworkGuid                 [16]byte
-	ConnectionType              int32
-	_                           uint32 // 8-byte alignment padding before ULONG64 speeds
-	TransmitLinkSpeed           uint64
-	ReceiveLinkSpeed            uint64
-	InOctets                    uint64
-	InUcastPkts                 uint64
-	InNUcastPkts                uint64
-	InDiscards                  uint64
-	InErrors                    uint64
-	InUnknownProtos             uint64
-	InUcastOctets               uint64
-	InMulticastOctets           uint64
-	InBroadcastOctets           uint64
-	OutOctets                   uint64
-	OutUcastPkts                uint64
-	OutNUcastPkts               uint64
-	OutDiscards                 uint64
-	OutErrors                   uint64
-	OutUcastOctets              uint64
-	OutMulticastOctets          uint64
-	OutBroadcastOctets          uint64
-	OutQLen                     uint64
+func isServiceNotExistErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "does not exist") || strings.Contains(low, "specified service does not exist")
 }
 
-// queryIfOctets calls GetIfEntry2 on MIB_IF_ROW2 and returns outbound/inbound byte counts.
-func queryIfOctets(luid uint64) (tx uint64, rx uint64) {
-	if luid == 0 {
-		return 0, 0
+func isServiceMarkedForDeleteErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	var row mibIfRow2
-	row.InterfaceLuid = luid
-	r1, _, _ := procGetIfEntry2.Call(uintptr(unsafe.Pointer(&row)))
-	if r1 != 0 {
-		return 0, 0
+	if errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return true
 	}
-	return row.OutOctets, row.InOctets
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "marked for deletion")
+}
+
+func terminateProcessPID(pid uint32) {
+	if pid <= 4 || pid == uint32(os.Getpid()) {
+		return
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		return
+	}
+	_ = windows.TerminateProcess(h, 1)
+	_ = windows.CloseHandle(h)
 }
 
 func installWindowsService(exePath, policyPath, vlessDpapiPath string) error {
@@ -667,10 +827,17 @@ func installWindowsService(exePath, policyPath, vlessDpapiPath string) error {
 	}
 	defer m.Disconnect()
 
-	s, err := m.OpenService(serviceName)
-	if err == nil {
-		s.Close()
-		return fmt.Errorf("service %s already exists", serviceName)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		s, oErr := m.OpenService(serviceName)
+		if oErr != nil {
+			break
+		}
+		_ = s.Close()
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("service %s already exists", serviceName)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	args := []string{
@@ -680,7 +847,7 @@ func installWindowsService(exePath, policyPath, vlessDpapiPath string) error {
 	if strings.TrimSpace(vlessDpapiPath) != "" {
 		args = append(args, "--vless-dpapi-file="+vlessDpapiPath)
 	}
-	s, err = m.CreateService(
+	s, err := m.CreateService(
 		serviceName,
 		exePath,
 		mgr.Config{
@@ -708,20 +875,68 @@ func uninstallWindowsService() error {
 
 	s, err := m.OpenService(serviceName)
 	if err != nil {
+		if isServiceNotExistErr(err) {
+			return nil
+		}
 		return err
 	}
-	defer s.Close()
 
 	if st, qErr := s.Query(); qErr == nil && st.State != svc.Stopped {
 		_, _ = s.Control(svc.Stop)
-		deadline := time.Now().Add(15 * time.Second)
+		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
-			time.Sleep(250 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			st, qErr = s.Query()
 			if qErr != nil || st.State == svc.Stopped {
 				break
 			}
 		}
+		if qErr == nil && st.State != svc.Stopped && st.ProcessId > 4 {
+			log.Printf("warn: service %s remained in state=%d after 8s; terminating PID %d", serviceName, st.State, st.ProcessId)
+			terminateProcessPID(st.ProcessId)
+			killDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(killDeadline) {
+				time.Sleep(200 * time.Millisecond)
+				st, qErr = s.Query()
+				if qErr != nil || st.State == svc.Stopped {
+					break
+				}
+			}
+		}
 	}
-	return s.Delete()
+
+	delErr := s.Delete()
+	// Close the handle immediately so SCM can remove the service entry without waiting.
+	_ = s.Close()
+	if delErr != nil && !isServiceMarkedForDeleteErr(delErr) && !isServiceNotExistErr(delErr) {
+		return delErr
+	}
+
+	rmDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(rmDeadline) {
+		tmp, oErr := m.OpenService(serviceName)
+		if oErr != nil {
+			if isServiceNotExistErr(oErr) {
+				return nil
+			}
+		} else {
+			var tmpPID uint32
+			if st, qErr := tmp.Query(); qErr == nil && st.State != svc.Stopped {
+				tmpPID = st.ProcessId
+			}
+			_ = tmp.Close()
+			if tmpPID > 4 {
+				terminateProcessPID(tmpPID)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	if tmp, oErr := m.OpenService(serviceName); oErr == nil {
+		_ = tmp.Close()
+		return fmt.Errorf("service %s still marked for deletion in SCM after timeout", serviceName)
+	} else if !isServiceNotExistErr(oErr) {
+		return oErr
+	}
+	return nil
 }

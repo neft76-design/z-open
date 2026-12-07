@@ -25,7 +25,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-const appVersion = "snc-service 0.3.0-d28"
+const appVersion = "snc-service 1.0.1"
 
 func main() {
 	mode := flag.String("mode", "", "operation mode: version|validate-config|seal-vless|apply-barrier|verify-barrier|clear-barrier|run-foreground|service|install|uninstall|launch-pool1|launch-pool2|ctl")

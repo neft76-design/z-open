@@ -4,30 +4,30 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"unsafe"
 
 	"github.com/vital/snc/core"
+	"golang.org/x/sys/windows"
 )
 
-func TestMibIfRow2Offsets(t *testing.T) {
-	var row mibIfRow2
-	if got := unsafe.Sizeof(row); got != 1352 {
-		t.Fatalf("sizeof(mibIfRow2) = %d, want 1352", got)
+func TestHealthMonitorAndUplinkTracker(t *testing.T) {
+	ut := newUplinkTracker(nil)
+	if ut.Get() != nil {
+		t.Fatal("expected nil initial uplink")
 	}
-	if got := unsafe.Offsetof(row.InOctets); got != 1208 {
-		t.Fatalf("offsetof(InOctets) = %d, want 1208", got)
+	mon := NewNetworkHealthMonitor(&core.PoolPolicy{SystemWideDefault: true}, nil, ut, []string{"203.0.113.10"})
+	mon.RecordHeal("восстановлены /32-маршруты")
+	snap := mon.Snapshot()
+	if snap == nil || snap.AutoHealCount != 1 || snap.LastHealReason == "" {
+		t.Fatalf("unexpected health snapshot after RecordHeal: %+v", snap)
 	}
-	if got := unsafe.Offsetof(row.InUcastPkts); got != 1216 {
-		t.Fatalf("offsetof(InUcastPkts) = %d, want 1216", got)
-	}
-	if got := unsafe.Offsetof(row.OutOctets); got != 1280 {
-		t.Fatalf("offsetof(OutOctets) = %d, want 1280", got)
-	}
-	if tx, rx := queryIfOctets(0); tx != 0 || rx != 0 {
-		t.Fatalf("queryIfOctets(0) = (%d, %d), want (0, 0)", tx, rx)
+	if got := redactServiceLine("connect 203.0.113.10:443 failed", []string{"203.0.113.10"}); got != "connect <vpn-endpoint>:443 failed" {
+		t.Fatalf("redactServiceLine leaked endpoint: %q", got)
 	}
 }
 
@@ -164,5 +164,27 @@ func TestReadPESizeOfImage(t *testing.T) {
 	}
 	if soi, ok := readPESizeOfImage(badPE); ok || soi != 0 {
 		t.Fatalf("expected badPE rejection, got (%d, %v)", soi, ok)
+	}
+}
+
+func TestServiceErrorClassificationHelpers(t *testing.T) {
+	if !isServiceNotExistErr(windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		t.Fatal("expected ERROR_SERVICE_DOES_NOT_EXIST to be recognized")
+	}
+	if !isServiceNotExistErr(fmt.Errorf("wrap: %w", windows.ERROR_SERVICE_DOES_NOT_EXIST)) {
+		t.Fatal("expected wrapped ERROR_SERVICE_DOES_NOT_EXIST to be recognized")
+	}
+	if isServiceNotExistErr(errors.New("access denied")) {
+		t.Fatal("unexpected match for unrelated error")
+	}
+
+	if !isServiceMarkedForDeleteErr(windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		t.Fatal("expected ERROR_SERVICE_MARKED_FOR_DELETE to be recognized")
+	}
+	if !isServiceMarkedForDeleteErr(errors.New("The specified service has been marked for deletion.")) {
+		t.Fatal("expected text match for marked-for-deletion error")
+	}
+	if isServiceMarkedForDeleteErr(errors.New("access denied")) {
+		t.Fatal("unexpected match for unrelated error")
 	}
 }

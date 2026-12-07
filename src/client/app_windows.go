@@ -72,10 +72,15 @@ type PoolView struct {
 	XrayPID        uint32 `json:"xray_pid"`
 	TxBytes        uint64 `json:"tx_bytes"`
 	RxBytes        uint64 `json:"rx_bytes"`
+	Reachable      bool   `json:"reachable"`
+	Degraded       bool   `json:"degraded"`
+	LatencyMs      int    `json:"latency_ms"`
+	HealthError    string `json:"health_error,omitempty"`
+	LastCheckedAt  string `json:"last_checked_at,omitempty"`
 }
 
 type KillSwitchState struct {
-	Mode           string   `json:"mode"`                      // off | armed | triggered
+	Mode           string   `json:"mode"` // off | armed | triggered | degraded
 	Scope          string   `json:"scope"`                     // none | strict_global | pool_fail_closed
 	Active         bool     `json:"active"`
 	Triggered      bool     `json:"triggered"`
@@ -108,6 +113,7 @@ type DashboardState struct {
 	StaleShieldApps            []string                  `json:"stale_shield_apps,omitempty"`
 	KillSwitch                 KillSwitchState           `json:"kill_switch"`
 	NetworkUplink              UplinkSummary             `json:"network_uplink"`
+	NetworkHealth              *ipc.NetworkHealthStatus  `json:"network_health,omitempty"`
 	WFP                        *wfp.BarrierStatus        `json:"wfp"`
 	Engines                    EngineHealth              `json:"engines"`
 	Pools                      []PoolView                `json:"pools"`
@@ -158,10 +164,19 @@ type NexusApp struct {
 	appUpdate     AppUpdateInfo
 	appReleaseAPI string
 
-	logMu           sync.Mutex
-	logs            []string
-	sensIPs         []string
-	lastErr         string
+	staleMu          sync.Mutex
+	staleAppsCache   []string
+	staleAppsChecked time.Time
+
+	healthMu           sync.Mutex
+	localHealthCache   *ipc.NetworkHealthStatus
+	localHealthChecked time.Time
+	localHealthProbing bool
+
+	logMu             sync.Mutex
+	logs              []string
+	sensIPs           []string
+	lastErr           string
 	disableServiceIPC bool
 }
 
@@ -291,10 +306,15 @@ func (a *NexusApp) RelaunchElevated() error {
 func (a *NexusApp) GetDashboardState() DashboardState {
 	snap := a.vault.Snapshot()
 	svcExists, svcRun := a.queryManagedService()
-	vb, _ := wfp.NewManager().VerifyBarriers()
 	var ctl *ipc.ControlResponse
 	if svcRun {
 		ctl, _ = ipc.SendControlCommand(ipc.ControlRequest{Cmd: "status"}, 1200*time.Millisecond)
+	}
+	var vb *wfp.BarrierStatus
+	if ctl != nil && ctl.OK && ctl.WFP != nil {
+		vb = ctl.WFP
+	} else {
+		vb, _ = wfp.NewManager().VerifyBarriers()
 	}
 	srvMap := make(map[string]ServerProfile, len(snap.Servers))
 	for i := range snap.Servers {
@@ -326,6 +346,11 @@ func (a *NexusApp) GetDashboardState() DashboardState {
 			pv.XrayPID = rp.XrayPID
 			pv.TxBytes = rp.TxBytes
 			pv.RxBytes = rp.RxBytes
+			pv.Reachable = rp.Reachable
+			pv.Degraded = rp.Degraded
+			pv.LatencyMs = rp.LatencyMs
+			pv.HealthError = rp.HealthError
+			pv.LastCheckedAt = rp.LastCheckedAt
 		}
 		views = append(views, pv)
 	}
@@ -339,8 +364,26 @@ func (a *NexusApp) GetDashboardState() DashboardState {
 	sysWide := snap.IsSystemWide()
 	vpnEn := snap.IsVPNEnabled()
 	dpiOnly := ctl != nil && ctl.OK && ctl.DPIDirectOnly
-	ksState := evaluateKillSwitchState(sysWide, snap.SystemWideStrictKillSwitch, vpnEn, dpiOnly, svcRun, vb, views)
-	uplink := detectUplinkSummary()
+
+	var netHealth *ipc.NetworkHealthStatus
+	if svcRun && ctl != nil && ctl.OK && ctl.Health != nil {
+		netHealth = ctl.Health
+	} else if !testing.Testing() {
+		netHealth = a.getCachedLocalNetworkHealth()
+	}
+
+	var uplink UplinkSummary
+	if netHealth != nil {
+		uplink = UplinkSummary{
+			Online:  netHealth.UplinkOnline,
+			Name:    netHealth.UplinkName,
+			IfIndex: netHealth.UplinkIfIndex,
+		}
+	} else {
+		uplink = detectUplinkSummary()
+	}
+
+	ksState := evaluateKillSwitchStateWithHealth(sysWide, snap.SystemWideStrictKillSwitch, vpnEn, dpiOnly, svcRun, vb, views, netHealth)
 
 	return DashboardState{
 		UIMode:                     snap.EffectiveUIMode(),
@@ -355,9 +398,10 @@ func (a *NexusApp) GetDashboardState() DashboardState {
 		WhitelistTarget:            wlTarget,
 		WhitelistAppsEnabled:       snap.IsWhitelistAppsEnabled(),
 		WhitelistApps:              wlViews,
-		StaleShieldApps:            a.detectStaleShieldProcesses(),
+		StaleShieldApps:            a.detectStaleShieldProcessesCached(),
 		KillSwitch:                 ksState,
 		NetworkUplink:              uplink,
+		NetworkHealth:              netHealth,
 		WFP:                        vb,
 		Engines:                    a.checkEngines(),
 		Pools:                      views,
@@ -373,6 +417,10 @@ func (a *NexusApp) GetDashboardState() DashboardState {
 }
 
 func evaluateKillSwitchState(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRunning bool, wfpStatus *wfp.BarrierStatus, pools []PoolView) KillSwitchState {
+	return evaluateKillSwitchStateWithHealth(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRunning, wfpStatus, pools, nil)
+}
+
+func evaluateKillSwitchStateWithHealth(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRunning bool, wfpStatus *wfp.BarrierStatus, pools []PoolView, health *ipc.NetworkHealthStatus) KillSwitchState {
 	hasStatic := wfpStatus != nil && (wfpStatus.BootTimeFilters > 0 || wfpStatus.PersistentFilters > 0)
 	if !hasStatic {
 		return KillSwitchState{
@@ -411,6 +459,8 @@ func evaluateKillSwitchState(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRu
 
 	if svcRunning && !dpiOnlyActive && vpnEnabled {
 		var downPools []string
+		var degradedPools []string
+		var degradedErr string
 		pool1Down := false
 		hasPool1 := false
 		for _, p := range pools {
@@ -421,6 +471,11 @@ func evaluateKillSwitchState(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRu
 				downPools = append(downPools, p.ID)
 				if strings.EqualFold(p.ID, "pool1") {
 					pool1Down = true
+				}
+			} else if p.Degraded {
+				degradedPools = append(degradedPools, p.ID)
+				if degradedErr == "" && p.HealthError != "" {
+					degradedErr = p.HealthError
 				}
 			}
 		}
@@ -446,6 +501,30 @@ func evaluateKillSwitchState(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRu
 			st.Reason = fmt.Sprintf("Туннель %s недоступен — WFP-барьер удерживает трафик пула в fail-closed", strings.Join(downPools, ", "))
 			return st
 		}
+		if health != nil && !health.UplinkOnline {
+			st.Mode = "triggered"
+			st.Triggered = true
+			if scope == "strict_global" {
+				st.BlockedPools = []string{"system"}
+			} else {
+				for _, p := range pools {
+					st.BlockedPools = append(st.BlockedPools, p.ID)
+				}
+			}
+			st.Reason = "Физический канал сети отключён — WFP Kill-Switch блокирует утечку до восстановления связи"
+			return st
+		}
+		if len(degradedPools) > 0 {
+			st.Mode = "degraded"
+			st.Triggered = true
+			st.BlockedPools = degradedPools
+			detail := degradedErr
+			if detail == "" {
+				detail = "проба доступности туннеля не отвечает"
+			}
+			st.Reason = fmt.Sprintf("Туннель %s не отвечает (%s) — WFP удерживает трафик от утечки, выполняется автовосстановление", strings.Join(degradedPools, ", "), detail)
+			return st
+		}
 
 		st.Mode = "armed"
 		if scope == "strict_global" {
@@ -459,6 +538,91 @@ func evaluateKillSwitchState(sysWide, strictKS, vpnEnabled, dpiOnlyActive, svcRu
 	st.Mode = "armed"
 	st.Reason = "WFP-барьер активен"
 	return st
+}
+
+func (a *NexusApp) getCachedLocalNetworkHealth() *ipc.NetworkHealthStatus {
+	a.healthMu.Lock()
+	cached := a.localHealthCache
+	stale := cached == nil || time.Since(a.localHealthChecked) >= 6*time.Second
+	alreadyProbing := a.localHealthProbing
+	if stale && !alreadyProbing {
+		a.localHealthProbing = true
+		go a.refreshLocalNetworkHealthAsync()
+	}
+	var out *ipc.NetworkHealthStatus
+	if cached != nil {
+		cp := *cached
+		out = &cp
+	}
+	a.healthMu.Unlock()
+	if out == nil {
+		up, _ := xray.DetectPhysicalUplink()
+		tcpUsed, udpUsed := xray.CountEphemeralPorts()
+		nh := &ipc.NetworkHealthStatus{
+			BypassRoutesOK:      true,
+			EphemeralTCPUsed:    tcpUsed,
+			EphemeralUDPUsed:    udpUsed,
+			EphemeralLimit:      xray.DefaultEphemeralLimit,
+			PortPressureWarning: tcpUsed >= 12000 || udpUsed >= 12000,
+			CheckedAt:           time.Now().Format("15:04:05"),
+		}
+		if up != nil {
+			nh.UplinkOnline = true
+			nh.UplinkName = up.Name
+			nh.UplinkIfIndex = up.Index
+			nh.UplinkGateway = up.GatewayIP
+			if luid, err := xray.LookupInterfaceLUIDByIndex(up.Index); err == nil {
+				nh.UplinkTxBytes, nh.UplinkRxBytes = xray.QueryInterfaceOctets(luid)
+			}
+		}
+		return nh
+	}
+	return out
+}
+
+func (a *NexusApp) refreshLocalNetworkHealthAsync() {
+	defer func() {
+		a.healthMu.Lock()
+		a.localHealthProbing = false
+		a.healthMu.Unlock()
+	}()
+	up, upErr := xray.DetectPhysicalUplink()
+	online := upErr == nil && up != nil && up.Index > 0
+	tcpUsed, udpUsed := xray.CountEphemeralPorts()
+	nh := &ipc.NetworkHealthStatus{
+		UplinkOnline:        online,
+		BypassRoutesOK:      true,
+		EphemeralTCPUsed:    tcpUsed,
+		EphemeralUDPUsed:    udpUsed,
+		EphemeralLimit:      xray.DefaultEphemeralLimit,
+		PortPressureWarning: tcpUsed >= 12000 || udpUsed >= 12000,
+		CheckedAt:           time.Now().Format("15:04:05"),
+	}
+	if online {
+		nh.UplinkName = up.Name
+		nh.UplinkIfIndex = up.Index
+		nh.UplinkGateway = up.GatewayIP
+		if luid, err := xray.LookupInterfaceLUIDByIndex(up.Index); err == nil {
+			nh.UplinkTxBytes, nh.UplinkRxBytes = xray.QueryInterfaceOctets(luid)
+		}
+		lat, dErr := xray.ProbeUDPDNS("ya.ru", "77.88.8.8", 2500*time.Millisecond, up.Index, "")
+		if dErr != nil {
+			lat, dErr = xray.ProbeUDPDNS("google.com", "8.8.8.8", 2000*time.Millisecond, up.Index, "")
+		}
+		if dErr == nil {
+			nh.DirectReachable = true
+			nh.DirectLatencyMs = lat
+		} else {
+			nh.DirectError = dErr.Error()
+		}
+	} else if upErr != nil {
+		nh.DirectError = upErr.Error()
+	}
+
+	a.healthMu.Lock()
+	a.localHealthCache = nh
+	a.localHealthChecked = time.Now()
+	a.healthMu.Unlock()
 }
 
 func detectUplinkSummary() UplinkSummary {
@@ -1912,7 +2076,14 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 	}
 
 	if exists, _ := queryWinService(sncServiceName); exists {
-		_, _ = runHiddenTimeout(20*time.Second, svcExe, "--mode=uninstall")
+		_, _ = runHiddenTimeout(25*time.Second, svcExe, "--mode=uninstall")
+		if !waitForServiceRemoved(sncServiceName, 4*time.Second) {
+			if killedSvc := terminateManagedServiceProcesses(a.dataDir, a.binDir); killedSvc > 0 {
+				a.addLog(fmt.Sprintf("Завершён зависший процесс snc-service.exe (%d)", killedSvc))
+			}
+			_, _ = runHiddenTimeout(15*time.Second, svcExe, "--mode=uninstall")
+			_ = waitForServiceRemoved(sncServiceName, 5*time.Second)
+		}
 	}
 	instArgs := []string{"--mode=install", "--policy=" + polPath}
 	if primaryDpapi != "" {
@@ -1940,7 +2111,7 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 	} else {
 		a.addLog("Служба SNCNetworkController запущена, пулы и WFP-барьеры активны")
 	}
-	if stale := a.detectStaleShieldProcesses(); len(stale) > 0 {
+	if stale := a.refreshStaleShieldProcessesCache(); len(stale) > 0 {
 		a.addLog("Внимание: обнаружены процессы со старой версией модуля snc-env-guard (" + strings.Join(stale, ", ") + ") — полностью закройте и заново откройте их для обновления изоляции")
 	}
 	return a.GetDashboardState(), nil
@@ -2005,6 +2176,17 @@ func (a *NexusApp) DeactivateClient() (DashboardState, error) {
 		time.Sleep(250 * time.Millisecond)
 		svcExists, svcRunning = queryWinService(sncServiceName)
 	}
+	if svcExists || svcRunning {
+		if killedSvc := terminateManagedServiceProcesses(a.dataDir, a.binDir); killedSvc > 0 {
+			a.addLog(fmt.Sprintf("Принудительно завершён зависший snc-service.exe (%d)", killedSvc))
+		}
+		if _, err := os.Stat(svcExe); err == nil {
+			_, _ = runHiddenTimeout(10*time.Second, svcExe, "--mode=uninstall", "--remove-barrier")
+			_ = mgr.ClearAll()
+		}
+		_ = waitForServiceRemoved(sncServiceName, 4*time.Second)
+		svcExists, svcRunning = queryWinService(sncServiceName)
+	}
 
 	st, verifyErr := mgr.VerifyBarriers()
 	if verifyErr != nil {
@@ -2028,18 +2210,26 @@ func (a *NexusApp) DeactivateClient() (DashboardState, error) {
 	a.vault.mu.Unlock()
 
 	a.lastErr = ""
+	a.invalidateStaleShieldCache()
 	a.addLog(fmt.Sprintf("Клиент деактивирован: служба удалена, WFP-фильтры=0, остановлено воркеров=%d. Штатная сеть и перезапуск Windows восстановлены (vault.json сохранён).", killed))
 	return a.GetDashboardState(), nil
 }
 
-func isManagedTransportExe(exePath string, allowedDirs ...string) bool {
+func isManagedExeInDirs(exePath string, allowedNames []string, allowedDirs ...string) bool {
 	cleaned := strings.TrimSpace(exePath)
 	if cleaned == "" {
 		return false
 	}
 	cleaned = filepath.Clean(cleaned)
 	base := strings.ToLower(filepath.Base(cleaned))
-	if base != "xray.exe" && base != "snc-singbox.exe" {
+	matchedName := false
+	for _, n := range allowedNames {
+		if base == strings.ToLower(strings.TrimSpace(n)) {
+			matchedName = true
+			break
+		}
+	}
+	if !matchedName {
 		return false
 	}
 	dir := strings.ToLower(filepath.Dir(cleaned))
@@ -2055,7 +2245,7 @@ func isManagedTransportExe(exePath string, allowedDirs ...string) bool {
 	return false
 }
 
-func terminateManagedTransportWorkers(allowedDirs ...string) int {
+func terminateManagedExesInDirs(allowedNames []string, allowedDirs ...string) int {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return 0
@@ -2072,7 +2262,7 @@ func terminateManagedTransportWorkers(allowedDirs ...string) int {
 	for {
 		pid := pe.ProcessID
 		if pid > 4 && pid != selfPID {
-			if exePath, ok := queryExePath(pid); ok && isManagedTransportExe(exePath, allowedDirs...) {
+			if exePath, ok := queryExePath(pid); ok && isManagedExeInDirs(exePath, allowedNames, allowedDirs...) {
 				if h, oErr := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid); oErr == nil {
 					if windows.TerminateProcess(h, 1) == nil {
 						killed++
@@ -2086,6 +2276,36 @@ func terminateManagedTransportWorkers(allowedDirs ...string) int {
 		}
 	}
 	return killed
+}
+
+func isManagedTransportExe(exePath string, allowedDirs ...string) bool {
+	return isManagedExeInDirs(exePath, []string{"xray.exe", "snc-singbox.exe"}, allowedDirs...)
+}
+
+func terminateManagedTransportWorkers(allowedDirs ...string) int {
+	return terminateManagedExesInDirs([]string{"xray.exe", "snc-singbox.exe"}, allowedDirs...)
+}
+
+func isManagedServiceExe(exePath string, allowedDirs ...string) bool {
+	return isManagedExeInDirs(exePath, []string{"snc-service.exe"}, allowedDirs...)
+}
+
+func terminateManagedServiceProcesses(allowedDirs ...string) int {
+	return terminateManagedExesInDirs([]string{"snc-service.exe"}, allowedDirs...)
+}
+
+func waitForServiceRemoved(name string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		exists, running := queryWinService(name)
+		if !exists && !running {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func (a *NexusApp) GetSanitizedLogs() string {
@@ -2325,6 +2545,36 @@ func (a *NexusApp) expectedShieldSizeOfImage(isX86 bool) (uint32, bool) {
 		}
 	}
 	return 0, false
+}
+
+func (a *NexusApp) invalidateStaleShieldCache() {
+	a.staleMu.Lock()
+	a.staleAppsChecked = time.Time{}
+	a.staleAppsCache = nil
+	a.staleMu.Unlock()
+}
+
+func (a *NexusApp) refreshStaleShieldProcessesCache() []string {
+	list := a.detectStaleShieldProcesses()
+	a.staleMu.Lock()
+	a.staleAppsCache = append([]string(nil), list...)
+	a.staleAppsChecked = time.Now()
+	a.staleMu.Unlock()
+	return list
+}
+
+func (a *NexusApp) detectStaleShieldProcessesCached() []string {
+	if testing.Testing() {
+		return nil
+	}
+	a.staleMu.Lock()
+	fresh := !a.staleAppsChecked.IsZero() && time.Since(a.staleAppsChecked) < 30*time.Second
+	cached := append([]string(nil), a.staleAppsCache...)
+	a.staleMu.Unlock()
+	if fresh {
+		return cached
+	}
+	return a.refreshStaleShieldProcessesCache()
 }
 
 // detectStaleShieldProcesses scans running processes in read-only mode for any mapped

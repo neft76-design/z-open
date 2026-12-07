@@ -54,17 +54,45 @@ type ControlRequest struct {
 	TestURLs           []string `json:"test_urls,omitempty"`            // Custom probe URLs/domains
 }
 
-// PoolRuntimeStatus reports live state and counters for a single VPN pool.
+// PoolRuntimeStatus reports live state, liveness probe metrics, and counters for a single VPN pool.
 type PoolRuntimeStatus struct {
-	ID      string `json:"id"`
-	TunName string `json:"tun_name"`
-	LocalIP string `json:"local_ip"`
-	Up      bool   `json:"up"`
-	Paused  bool   `json:"paused"`
-	IfIndex int    `json:"if_index"`
-	XrayPID uint32 `json:"xray_pid"`
-	TxBytes uint64 `json:"tx_bytes"`
-	RxBytes uint64 `json:"rx_bytes"`
+	ID            string `json:"id"`
+	TunName       string `json:"tun_name"`
+	LocalIP       string `json:"local_ip"`
+	Up            bool   `json:"up"`
+	Paused        bool   `json:"paused"`
+	IfIndex       int    `json:"if_index"`
+	XrayPID       uint32 `json:"xray_pid"`
+	TxBytes       uint64 `json:"tx_bytes"`
+	RxBytes       uint64 `json:"rx_bytes"`
+	Reachable     bool   `json:"reachable"`
+	Degraded      bool   `json:"degraded"`
+	LatencyMs     int    `json:"latency_ms"`
+	HealthError   string `json:"health_error,omitempty"`
+	LastCheckedAt string `json:"last_checked_at,omitempty"`
+}
+
+// NetworkHealthStatus reports real end-to-end physical uplink, direct DNS, bypass route,
+// Windows ephemeral port pressure, and automatic self-heal telemetry.
+type NetworkHealthStatus struct {
+	UplinkOnline        bool   `json:"uplink_online"`
+	UplinkName          string `json:"uplink_name,omitempty"`
+	UplinkIfIndex       int    `json:"uplink_if_index,omitempty"`
+	UplinkGateway       string `json:"uplink_gateway,omitempty"`
+	UplinkTxBytes       uint64 `json:"uplink_tx_bytes"`
+	UplinkRxBytes       uint64 `json:"uplink_rx_bytes"`
+	DirectReachable     bool   `json:"direct_reachable"`
+	DirectLatencyMs     int    `json:"direct_latency_ms"`
+	DirectError         string `json:"direct_error,omitempty"`
+	BypassRoutesOK      bool   `json:"bypass_routes_ok"`
+	EphemeralTCPUsed    int    `json:"ephemeral_tcp_used"`
+	EphemeralUDPUsed    int    `json:"ephemeral_udp_used"`
+	EphemeralLimit      int    `json:"ephemeral_limit"`
+	PortPressureWarning bool   `json:"port_pressure_warning"`
+	AutoHealCount       int    `json:"auto_heal_count"`
+	LastHealReason      string `json:"last_heal_reason,omitempty"`
+	LastHealAt          string `json:"last_heal_at,omitempty"`
+	CheckedAt           string `json:"checked_at,omitempty"`
 }
 
 // ZapretRuntimeStatus reports live state of the parallel DPI-Direct (Flowseal/winws) contour.
@@ -132,6 +160,7 @@ type ControlResponse struct {
 	WFP           *wfp.BarrierStatus   `json:"wfp,omitempty"`
 	Zapret        *ZapretRuntimeStatus `json:"zapret,omitempty"`
 	ZapretProbe   *ZapretProbeStatus   `json:"zapret_probe,omitempty"`
+	Health        *NetworkHealthStatus `json:"health,omitempty"`
 }
 
 // ServeControlPipe serves admin-only Named Pipe requests until ctx is canceled.

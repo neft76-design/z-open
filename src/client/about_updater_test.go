@@ -23,7 +23,7 @@ func TestAboutInfoAndLiveDPIModuleVersion(t *testing.T) {
 
 	// Without Zapret installed yet.
 	about1 := app.GetAboutInfo()
-	if about1.AppName != "Z Open" || about1.Author != "Vivaldi" || about1.Version != "1.0.0" {
+	if about1.AppName != "Z Open" || about1.Author != "Vivaldi" || about1.Version != "1.0.1" {
 		t.Fatalf("unexpected about metadata: %+v", about1)
 	}
 	if about1.RepoURL != "https://github.com/neft76-design/z-open" {
@@ -103,14 +103,14 @@ func TestAppUpdateCheckAndChecksumVerification(t *testing.T) {
 		t.Fatalf("expected UpdateAvailable=true for v1.1.0, got %+v", upd)
 	}
 
-	// 2. Current version v1.0.0 -> UpdateAvailable=false.
-	tag = "v1.0.0"
+	// 2. Current version v1.0.1 -> UpdateAvailable=false.
+	tag = "v1.0.1"
 	upd2, err := app.CheckAppUpdate()
 	if err != nil {
-		t.Fatalf("CheckAppUpdate(v1.0.0) failed: %v", err)
+		t.Fatalf("CheckAppUpdate(v1.0.1) failed: %v", err)
 	}
 	if upd2.UpdateAvailable {
-		t.Fatalf("expected UpdateAvailable=false for v1.0.0, got %+v", upd2)
+		t.Fatalf("expected UpdateAvailable=false for v1.0.1, got %+v", upd2)
 	}
 
 	// 3. Private or unpublished repo (HTTP 404) -> PrivateOrMissing=true, err == nil.

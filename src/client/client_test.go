@@ -9,6 +9,7 @@ import (
 
 	"github.com/vital/snc/core"
 	"github.com/vital/snc/drivers/wfp"
+	"github.com/vital/snc/ipc"
 )
 
 func TestVaultImportBuildPolicyAndAppAssignment(t *testing.T) {
@@ -582,5 +583,41 @@ func TestEvaluateKillSwitchState(t *testing.T) {
 	ksP2Down := evaluateKillSwitchState(true, false, true, false, true, vbActive, poolsP2Down)
 	if ksP2Down.Mode != "triggered" || !ksP2Down.Triggered || len(ksP2Down.BlockedPools) != 1 || ksP2Down.BlockedPools[0] != "pool2" {
 		t.Fatalf("expected triggered for down pool2, got %+v", ksP2Down)
+	}
+
+	// 7. Degraded when pool1 TUN is UP but live liveness probe fails (silent tunnel stall)
+	poolsDegraded := []PoolView{
+		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: true, Degraded: true, HealthError: "i/o timeout"},
+	}
+	ksDegraded := evaluateKillSwitchStateWithHealth(true, true, true, false, true, vbActive, poolsDegraded, &ipc.NetworkHealthStatus{UplinkOnline: true})
+	if ksDegraded.Mode != "degraded" || !ksDegraded.Triggered || !strings.Contains(ksDegraded.Reason, "i/o timeout") {
+		t.Fatalf("expected degraded kill_switch when live tunnel probe fails, got %+v", ksDegraded)
+	}
+
+	// 8. Triggered when physical uplink goes offline
+	ksOffline := evaluateKillSwitchStateWithHealth(true, true, true, false, true, vbActive, poolsUp, &ipc.NetworkHealthStatus{UplinkOnline: false})
+	if ksOffline.Mode != "triggered" || !ksOffline.Triggered {
+		t.Fatalf("expected triggered when physical uplink is offline, got %+v", ksOffline)
+	}
+}
+
+func TestIsManagedServiceExe(t *testing.T) {
+	dataDir := `C:\ProgramData\SNC-Client`
+	binDir := `C:\Program Files\Z Open`
+
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{path: `C:\ProgramData\SNC-Client\snc-service.exe`, want: true},
+		{path: `c:\program files\z open\SNC-SERVICE.EXE`, want: true},
+		{path: `C:\ProgramData\SNC-Client\xray.exe`, want: false},
+		{path: `C:\Temp\snc-service.exe`, want: false},
+		{path: ``, want: false},
+	}
+	for _, tc := range cases {
+		if got := isManagedServiceExe(tc.path, dataDir, binDir); got != tc.want {
+			t.Errorf("isManagedServiceExe(%q) = %v, want %v", tc.path, got, tc.want)
+		}
 	}
 }

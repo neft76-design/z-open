@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -52,6 +53,7 @@ type Runner struct {
 	cmd     *exec.Cmd
 	doneCh  chan struct{}
 	running atomic.Bool
+	logCb   func(line string)
 }
 
 func NewRunner(exePath string) *Runner {
@@ -60,6 +62,14 @@ func NewRunner(exePath string) *Runner {
 
 func NewSingBoxRunner(exePath string) *Runner {
 	return &Runner{exePath: exePath, isSingBox: true}
+}
+
+// SetLogCallback registers an optional callback invoked with complete output lines emitted by
+// xray.exe or snc-singbox.exe while running.
+func (r *Runner) SetLogCallback(cb func(line string)) {
+	r.mu.Lock()
+	r.logCb = cb
+	r.mu.Unlock()
 }
 
 func (r *Runner) engineArgs(validate bool) []string {
@@ -103,7 +113,8 @@ func (r *Runner) Start(ctx context.Context, configJSON []byte, tunName string, t
 		return nil, err
 	}
 	var logBuf bytes.Buffer
-	tail := &safeTailWriter{buf: &logBuf, max: 4096}
+	logCb := r.logCb
+	tail := &safeTailWriter{buf: &logBuf, max: 4096, cb: logCb}
 	cmd.Stdout = io.Writer(tail)
 	cmd.Stderr = io.Writer(tail)
 	if err := cmd.Start(); err != nil {
@@ -121,6 +132,12 @@ func (r *Runner) Start(ctx context.Context, configJSON []byte, tunName string, t
 		_, _ = cmd.Process.Wait()
 		r.running.Store(false)
 		close(doneCh)
+		r.mu.Lock()
+		if r.cmd == cmd {
+			r.cmd = nil
+			r.doneCh = nil
+		}
+		r.mu.Unlock()
 		return nil, fmt.Errorf("write xray stdin config: %w", err)
 	}
 	_ = stdin.Close()
@@ -192,6 +209,21 @@ func (r *Runner) PID() uint32 {
 	return uint32(r.cmd.Process.Pid)
 }
 
+// LookupInterfaceLUIDByIndex resolves NET_LUID directly for an interface index without requiring net.InterfaceByName.
+func LookupInterfaceLUIDByIndex(ifIndex int) (uint64, error) {
+	if ifIndex <= 0 {
+		return 0, fmt.Errorf("invalid interface index %d", ifIndex)
+	}
+	var luid uint64
+	r1, _, _ := procConvertInterfaceIndexToLuid.Call(
+		uintptr(uint32(ifIndex)),
+		uintptr(unsafe.Pointer(&luid)),
+	)
+	if r1 != 0 || luid == 0 {
+		return 0, fmt.Errorf("ConvertInterfaceIndexToLuid(index=%d) failed: %d", ifIndex, r1)
+	}
+	return luid, nil
+}
 // LookupInterfaceLUID verifies that the interface is Up and resolves its NET_LUID.
 func LookupInterfaceLUID(name string) (*TunInterface, error) {
 	iface, err := net.InterfaceByName(name)
@@ -201,19 +233,26 @@ func LookupInterfaceLUID(name string) (*TunInterface, error) {
 	if iface.Flags&net.FlagUp == 0 {
 		return nil, fmt.Errorf("interface %q is not UP", name)
 	}
-	var luid uint64
-	r1, _, _ := procConvertInterfaceIndexToLuid.Call(
-		uintptr(uint32(iface.Index)),
-		uintptr(unsafe.Pointer(&luid)),
-	)
-	if r1 != 0 || luid == 0 {
-		return nil, fmt.Errorf("ConvertInterfaceIndexToLuid(%s, index=%d) failed: %d", name, iface.Index, r1)
+	luid, err := LookupInterfaceLUIDByIndex(iface.Index)
+	if err != nil {
+		return nil, fmt.Errorf("ConvertInterfaceIndexToLuid(%s, index=%d): %w", name, iface.Index, err)
 	}
 	return &TunInterface{
 		Name:  name,
 		Index: iface.Index,
 		LUID:  luid,
 	}, nil
+}
+
+func runNetsh(timeout time.Duration, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "netsh", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.CombinedOutput()
 }
 
 // ConfigureIsolatedTunRouting sets a high interface metric (e.g. 500) and an on-link
@@ -229,25 +268,20 @@ func ConfigureIsolatedTunRouting(tun *TunInterface, metric int) error {
 	idxStr := strconv.Itoa(tun.Index)
 	metricStr := strconv.Itoa(metric)
 
-	setIf := exec.Command("netsh", "interface", "ipv4", "set", "interface", idxStr, "metric="+metricStr, "store=active")
-	if out, err := setIf.CombinedOutput(); err != nil {
+	if out, err := runNetsh(10*time.Second, "interface", "ipv4", "set", "interface", idxStr, "metric="+metricStr, "store=active"); err != nil {
 		return fmt.Errorf("netsh set interface metric failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
-	addRoute := exec.Command("netsh", "interface", "ipv4", "add", "route", "prefix=0.0.0.0/0", "interface="+idxStr, "metric="+metricStr, "store=active")
-	if out, err := addRoute.CombinedOutput(); err != nil {
-		setRoute := exec.Command("netsh", "interface", "ipv4", "set", "route", "prefix=0.0.0.0/0", "interface="+idxStr, "metric="+metricStr, "store=active")
-		if out2, err2 := setRoute.CombinedOutput(); err2 != nil {
+	if out, err := runNetsh(10*time.Second, "interface", "ipv4", "add", "route", "prefix=0.0.0.0/0", "interface="+idxStr, "metric="+metricStr, "store=active"); err != nil {
+		if out2, err2 := runNetsh(10*time.Second, "interface", "ipv4", "set", "route", "prefix=0.0.0.0/0", "interface="+idxStr, "metric="+metricStr, "store=active"); err2 != nil {
 			return fmt.Errorf("netsh add/set TUN route failed: %v (%s) / %v (%s)", err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
 		}
 	}
 
-	setDNS := exec.Command("netsh", "interface", "ipv4", "set", "dnsservers", "name="+idxStr, "source=static", "address=1.1.1.1", "register=none", "validate=no")
-	if out, err := setDNS.CombinedOutput(); err != nil {
+	if out, err := runNetsh(10*time.Second, "interface", "ipv4", "set", "dnsservers", "name="+idxStr, "source=static", "address=1.1.1.1", "register=none", "validate=no"); err != nil {
 		return fmt.Errorf("netsh set TUN DNS failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	addDNS2 := exec.Command("netsh", "interface", "ipv4", "add", "dnsservers", "name="+idxStr, "address=8.8.8.8", "index=2", "validate=no")
-	_, _ = addDNS2.CombinedOutput()
+	_, _ = runNetsh(10*time.Second, "interface", "ipv4", "add", "dnsservers", "name="+idxStr, "address=8.8.8.8", "index=2", "validate=no")
 	return nil
 }
 
@@ -325,9 +359,7 @@ func selectBestPhysicalUplink(routes []ipv4RouteEntry, ifaces []ifaceCandidate) 
 	return best, nil
 }
 
-// DetectPhysicalUplink discovers the active UP physical IPv4 network interface and default gateway
-// (excluding loopback and SNC/Wintun virtual adapters) for system-wide VPN bypass and outbound binding.
-func DetectPhysicalUplink() (*UplinkInterface, error) {
+func readIPv4ForwardTable() ([]ipv4RouteEntry, error) {
 	var size uint32
 	r1, _, _ := procGetIpForwardTable.Call(0, uintptr(unsafe.Pointer(&size)), 1)
 	if size == 0 {
@@ -357,6 +389,16 @@ func DetectPhysicalUplink() (*UplinkInterface, error) {
 			IfIndex: int(row.ForwardIfIndex),
 			Metric:  row.ForwardMetric1,
 		})
+	}
+	return routes, nil
+}
+
+// DetectPhysicalUplink discovers the active UP physical IPv4 network interface and default gateway
+// (excluding loopback and SNC/Wintun virtual adapters) for system-wide VPN bypass and outbound binding.
+func DetectPhysicalUplink() (*UplinkInterface, error) {
+	routes, err := readIPv4ForwardTable()
+	if err != nil {
+		return nil, err
 	}
 
 	netIfs, err := net.Interfaces()
@@ -407,6 +449,122 @@ func collectSystemWideBypassIPs(vpnServerIPs []string) []string {
 	return out
 }
 
+func ipv4StrToLEUint32(raw string) (uint32, bool) {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return 0, false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(v4), true
+}
+
+func hasBypassHostRoutesInTable(routes []ipv4RouteEntry, ifIndex int, vpnServerIPs []string) bool {
+	if ifIndex <= 0 {
+		return false
+	}
+	for _, ip := range collectSystemWideBypassIPs(vpnServerIPs) {
+		targetLE, ok := ipv4StrToLEUint32(ip)
+		if !ok {
+			continue
+		}
+		found := false
+		for _, r := range routes {
+			if r.IfIndex == ifIndex && r.Dest == targetLE && r.Mask == 0xFFFFFFFF {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// HasBypassHostRoutes reports whether all /32 physical bypass routes (VPN servers + 77.88.8.8)
+// currently exist on uplink.Index in the Windows IPv4 routing table.
+func HasBypassHostRoutes(uplink *UplinkInterface, vpnServerIPs []string) bool {
+	if uplink == nil || uplink.Index <= 0 {
+		return false
+	}
+	routes, err := readIPv4ForwardTable()
+	if err != nil {
+		return false
+	}
+	return hasBypassHostRoutesInTable(routes, uplink.Index, vpnServerIPs)
+}
+
+func hasSystemWideSplitRoutesInTable(routes []ipv4RouteEntry, tunIfIndex int) bool {
+	if tunIfIndex <= 0 {
+		return false
+	}
+	const halfMaskLE = 0x00000080 // 128.0.0.0 in little-endian Windows MIB_IPFORWARDROW
+	const highNetLE = 0x00000080  // 128.0.0.0 in little-endian
+	hasLow := false
+	hasHigh := false
+	for _, r := range routes {
+		if r.IfIndex != tunIfIndex || r.Mask != halfMaskLE {
+			continue
+		}
+		if r.Dest == 0 {
+			hasLow = true
+		} else if r.Dest == highNetLE {
+			hasHigh = true
+		}
+	}
+	return hasLow && hasHigh
+}
+
+// HasSystemWideSplitRoutes reports whether both 0.0.0.0/1 and 128.0.0.0/1 active routes
+// currently point to tunIfIndex in the Windows IPv4 routing table.
+func HasSystemWideSplitRoutes(tunIfIndex int) bool {
+	if tunIfIndex <= 0 {
+		return false
+	}
+	routes, err := readIPv4ForwardTable()
+	if err != nil {
+		return false
+	}
+	return hasSystemWideSplitRoutesInTable(routes, tunIfIndex)
+}
+
+// EnsureSystemWideBypassRoutes installs or refreshes all /32 bypass host routes (VPN servers + 77.88.8.8)
+// on the physical uplink without restarting the TUN adapter.
+func EnsureSystemWideBypassRoutes(uplink *UplinkInterface, vpnServerIPs []string) error {
+	if uplink == nil || uplink.Index <= 0 || strings.TrimSpace(uplink.GatewayIP) == "" {
+		return fmt.Errorf("invalid physical uplink interface")
+	}
+	upIdx := strconv.Itoa(uplink.Index)
+	for _, ip := range collectSystemWideBypassIPs(vpnServerIPs) {
+		prefix := ip + "/32"
+		if out, err := runNetsh(10*time.Second, "interface", "ipv4", "add", "route", "prefix="+prefix, "interface="+upIdx, "nexthop="+uplink.GatewayIP, "metric=1", "store=active"); err != nil {
+			if out2, err2 := runNetsh(10*time.Second, "interface", "ipv4", "set", "route", "prefix="+prefix, "interface="+upIdx, "nexthop="+uplink.GatewayIP, "metric=1", "store=active"); err2 != nil {
+				return fmt.Errorf("netsh add/set bypass host route %s failed: %v (%s) / %v (%s)", prefix, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
+			}
+		}
+	}
+	return nil
+}
+
+// EnsureSystemWideSplitRoutes installs or refreshes active 0.0.0.0/1 + 128.0.0.0/1 routes on tun.
+func EnsureSystemWideSplitRoutes(tun *TunInterface) error {
+	if tun == nil || tun.Index <= 0 {
+		return fmt.Errorf("invalid TUN interface")
+	}
+	tunIdx := strconv.Itoa(tun.Index)
+	for _, prefix := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
+		if out, err := runNetsh(10*time.Second, "interface", "ipv4", "add", "route", "prefix="+prefix, "interface="+tunIdx, "metric=5", "store=active"); err != nil {
+			if out2, err2 := runNetsh(10*time.Second, "interface", "ipv4", "set", "route", "prefix="+prefix, "interface="+tunIdx, "metric=5", "store=active"); err2 != nil {
+				return fmt.Errorf("netsh add/set system-wide route %s failed: %v (%s) / %v (%s)", prefix, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
+			}
+		}
+	}
+	return nil
+}
+
 // ConfigureSystemWideTunRouting installs split-default routes (0.0.0.0/1 + 128.0.0.0/1, store=active)
 // on pool1's TUN interface so ALL Windows traffic enters VPN immediately without altering or deleting
 // the native 0.0.0.0/0 physical gateway route, while adding /32 bypass host routes for VPN servers & 77.88.8.8.
@@ -414,47 +572,20 @@ func ConfigureSystemWideTunRouting(tun *TunInterface, uplink *UplinkInterface, v
 	if tun == nil || tun.Index <= 0 {
 		return fmt.Errorf("invalid TUN interface")
 	}
-	if uplink == nil || uplink.Index <= 0 || strings.TrimSpace(uplink.GatewayIP) == "" {
-		return fmt.Errorf("invalid physical uplink interface")
+	if err := EnsureSystemWideBypassRoutes(uplink, vpnServerIPs); err != nil {
+		return err
 	}
+
 	tunIdx := strconv.Itoa(tun.Index)
-	upIdx := strconv.Itoa(uplink.Index)
-
-	// 1. Add /32 host routes on physical uplink FIRST so VPN servers & 77.88.8.8 never lose connectivity.
-	for _, ip := range collectSystemWideBypassIPs(vpnServerIPs) {
-		prefix := ip + "/32"
-		addHost := exec.Command("netsh", "interface", "ipv4", "add", "route", "prefix="+prefix, "interface="+upIdx, "nexthop="+uplink.GatewayIP, "metric=1", "store=active")
-		if out, err := addHost.CombinedOutput(); err != nil {
-			setHost := exec.Command("netsh", "interface", "ipv4", "set", "route", "prefix="+prefix, "interface="+upIdx, "nexthop="+uplink.GatewayIP, "metric=1", "store=active")
-			if out2, err2 := setHost.CombinedOutput(); err2 != nil {
-				return fmt.Errorf("netsh add/set bypass host route %s failed: %v (%s) / %v (%s)", prefix, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
-			}
-		}
-	}
-
-	// 2. Configure low metric (5) and Split-DNS targets on pool1 TUN.
-	setIf := exec.Command("netsh", "interface", "ipv4", "set", "interface", tunIdx, "metric=5", "store=active")
-	if out, err := setIf.CombinedOutput(); err != nil {
+	if out, err := runNetsh(10*time.Second, "interface", "ipv4", "set", "interface", tunIdx, "metric=5", "store=active"); err != nil {
 		return fmt.Errorf("netsh set system-wide TUN metric failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	setDNS := exec.Command("netsh", "interface", "ipv4", "set", "dnsservers", "name="+tunIdx, "source=static", "address=1.1.1.1", "register=none", "validate=no")
-	if out, err := setDNS.CombinedOutput(); err != nil {
+	if out, err := runNetsh(10*time.Second, "interface", "ipv4", "set", "dnsservers", "name="+tunIdx, "source=static", "address=1.1.1.1", "register=none", "validate=no"); err != nil {
 		return fmt.Errorf("netsh set system-wide TUN DNS failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	addDNS2 := exec.Command("netsh", "interface", "ipv4", "add", "dnsservers", "name="+tunIdx, "address=8.8.8.8", "index=2", "validate=no")
-	_, _ = addDNS2.CombinedOutput()
+	_, _ = runNetsh(10*time.Second, "interface", "ipv4", "add", "dnsservers", "name="+tunIdx, "address=8.8.8.8", "index=2", "validate=no")
 
-	// 3. Install active split-default routes (0.0.0.0/1 + 128.0.0.0/1) on TUN without touching native 0.0.0.0/0.
-	for _, prefix := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		addR := exec.Command("netsh", "interface", "ipv4", "add", "route", "prefix="+prefix, "interface="+tunIdx, "metric=5", "store=active")
-		if out, err := addR.CombinedOutput(); err != nil {
-			setR := exec.Command("netsh", "interface", "ipv4", "set", "route", "prefix="+prefix, "interface="+tunIdx, "metric=5", "store=active")
-			if out2, err2 := setR.CombinedOutput(); err2 != nil {
-				return fmt.Errorf("netsh add/set system-wide route %s failed: %v (%s) / %v (%s)", prefix, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
-			}
-		}
-	}
-	return nil
+	return EnsureSystemWideSplitRoutes(tun)
 }
 
 // CleanupSystemWideBypassRoutes removes transient store=active /32 host routes installed on the physical uplink.
@@ -464,26 +595,52 @@ func CleanupSystemWideBypassRoutes(uplink *UplinkInterface, vpnServerIPs []strin
 	}
 	upIdx := strconv.Itoa(uplink.Index)
 	for _, ip := range collectSystemWideBypassIPs(vpnServerIPs) {
-		del := exec.Command("netsh", "interface", "ipv4", "delete", "route", "prefix="+ip+"/32", "interface="+upIdx, "store=active")
-		_, _ = del.CombinedOutput()
+		_, _ = runNetsh(10*time.Second, "interface", "ipv4", "delete", "route", "prefix="+ip+"/32", "interface="+upIdx, "store=active")
 	}
 }
 
 type safeTailWriter struct {
-	mu  sync.Mutex
-	buf *bytes.Buffer
-	max int
+	mu      sync.Mutex
+	buf     *bytes.Buffer
+	max     int
+	cb      func(line string)
+	pending string
 }
 
 func (w *safeTailWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.buf.Write(p)
 	if w.buf.Len() > w.max {
 		b := w.buf.Bytes()
 		keep := append([]byte(nil), b[len(b)-w.max:]...)
 		w.buf.Reset()
 		w.buf.Write(keep)
+	}
+	var emitLines []string
+	if w.cb != nil {
+		w.pending += string(p)
+		for {
+			idx := strings.IndexByte(w.pending, '\n')
+			if idx < 0 {
+				break
+			}
+			line := strings.TrimSpace(w.pending[:idx])
+			w.pending = w.pending[idx+1:]
+			if line != "" {
+				emitLines = append(emitLines, line)
+			}
+		}
+		if len(w.pending) > 1024 {
+			w.pending = w.pending[len(w.pending)-512:]
+		}
+	}
+	cb := w.cb
+	w.mu.Unlock()
+
+	if cb != nil {
+		for _, ln := range emitLines {
+			cb(ln)
+		}
 	}
 	return len(p), nil
 }

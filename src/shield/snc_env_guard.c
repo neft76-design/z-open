@@ -332,7 +332,7 @@ static void refresh_live_state(void) {
         }
     } else if (!g_envPinned) {
         ULONGLONG now = GetTickCount64();
-        if (g_lastPidPollMs == 0 || (now - g_lastPidPollMs) >= 500) {
+        if (g_lastPidPollMs == 0 || (now - g_lastPidPollMs) >= 1500) {
             g_lastPidPollMs = now;
             poll_pid_config_locked();
         }
@@ -428,6 +428,29 @@ static int enforce_pool1_socket(SOCKET s, const struct sockaddr *target) {
     if (!target) return 0;
 
     if (g_mode == MODE_POOL2) {
+        if (target->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)target;
+            static const uint8_t v4mapPrefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+            const uint8_t *b = (const uint8_t *)&sin6->sin6_addr;
+            if (memcmp(b, v4mapPrefix, 12) == 0) {
+                uint32_t mappedNet = 0;
+                memcpy(&mappedNet, b + 12, 4);
+                if (mappedNet == 0) return 0;
+                if (is_loopback_v4(mappedNet)) {
+                    uint16_t dstPort = ntohs(sin6->sin6_port);
+                    if (dstPort >= 10811 && dstPort <= 10814) {
+                        WSASetLastError(WSAECONNREFUSED);
+                        return SOCKET_ERROR;
+                    }
+                    return 0;
+                }
+                if (g_physIfIndex != 0) {
+                    DWORD ifNet = htonl(g_physIfIndex);
+                    setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char *)&ifNet, sizeof(ifNet));
+                }
+            }
+            return 0;
+        }
         if (target->sa_family != AF_INET) return 0;
         const struct sockaddr_in *sin = (const struct sockaddr_in *)target;
         uint32_t dstNet = sin->sin_addr.s_addr;
@@ -496,25 +519,25 @@ static int enforce_pool1_socket(SOCKET s, const struct sockaddr *target) {
     return 0;
 }
 
-/* Minimal RFC-1035 DNS A query over UDP pinned strictly to SNC-Pool1-TUN. */
-static int query_single_dns_over_tun(const uint8_t *pkt, int pos, uint16_t txid, uint32_t dnsServerHostOrder, uint32_t *outIPs, int maxIPs) {
+/* Minimal RFC-1035 DNS A query over UDP pinned strictly to an explicit interface (TUN or physical NIC). */
+static int query_single_dns_on_iface(const uint8_t *pkt, int pos, uint16_t txid, uint32_t dnsServerHostOrder, DWORD bindIfIndex, uint32_t bindLocalIpNet, uint32_t *outIPs, int maxIPs) {
     SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, 0);
     if (s == INVALID_SOCKET) {
         s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     }
     if (s == INVALID_SOCKET) return 0;
 
-    DWORD timeoutMs = 3000;
+    DWORD timeoutMs = 2500;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeoutMs, sizeof(timeoutMs));
-    if (g_tunIfIndex != 0) {
-        DWORD ifNet = htonl(g_tunIfIndex);
+    if (bindIfIndex != 0) {
+        DWORD ifNet = htonl(bindIfIndex);
         setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char *)&ifNet, sizeof(ifNet));
     }
-    if (g_tunIP != 0) {
+    if (bindLocalIpNet != 0) {
         struct sockaddr_in bsa;
         memset(&bsa, 0, sizeof(bsa));
         bsa.sin_family = AF_INET;
-        bsa.sin_addr.s_addr = g_tunIP;
+        bsa.sin_addr.s_addr = bindLocalIpNet;
         bind(s, (const struct sockaddr *)&bsa, sizeof(bsa));
     }
 
@@ -581,9 +604,8 @@ static int query_single_dns_over_tun(const uint8_t *pkt, int pos, uint16_t txid,
     return count;
 }
 
-static int resolve_dns_over_tun(const char *host, uint32_t *outIPs, int maxIPs) {
-    refresh_live_state();
-    if (!host || !outIPs || maxIPs <= 0) return 0;
+static int resolve_dns_with_servers(const char *host, const uint32_t *dnsServers, int serverCount, DWORD bindIfIndex, uint32_t bindLocalIpNet, uint32_t *outIPs, int maxIPs) {
+    if (!host || !outIPs || maxIPs <= 0 || !dnsServers || serverCount <= 0) return 0;
 
     uint8_t pkt[512];
     memset(pkt, 0, sizeof(pkt));
@@ -612,12 +634,23 @@ static int resolve_dns_over_tun(const char *host, uint32_t *outIPs, int maxIPs) 
     pkt[pos++] = 0x00; pkt[pos++] = 0x01; /* QTYPE = A */
     pkt[pos++] = 0x00; pkt[pos++] = 0x01; /* QCLASS = IN */
 
-    static const uint32_t dnsServers[2] = { 0x01010101u, 0x08080808u }; /* 1.1.1.1, 8.8.8.8 */
-    for (int i = 0; i < 2; i++) {
-        int count = query_single_dns_over_tun(pkt, pos, txid, dnsServers[i], outIPs, maxIPs);
+    for (int i = 0; i < serverCount; i++) {
+        int count = query_single_dns_on_iface(pkt, pos, txid, dnsServers[i], bindIfIndex, bindLocalIpNet, outIPs, maxIPs);
         if (count > 0) return count;
     }
     return 0;
+}
+
+static int resolve_dns_over_tun(const char *host, uint32_t *outIPs, int maxIPs) {
+    refresh_live_state();
+    static const uint32_t dnsServers[2] = { 0x01010101u, 0x08080808u }; /* 1.1.1.1, 8.8.8.8 */
+    return resolve_dns_with_servers(host, dnsServers, 2, g_tunIfIndex, g_tunIP, outIPs, maxIPs);
+}
+
+static int resolve_dns_over_phys(const char *host, uint32_t *outIPs, int maxIPs) {
+    refresh_live_state();
+    static const uint32_t dnsServers[4] = { 0x4D580808u, 0x4D580801u, 0x08080808u, 0x01010101u }; /* 77.88.8.8, 77.88.8.1, 8.8.8.8, 1.1.1.1 */
+    return resolve_dns_with_servers(host, dnsServers, 4, g_physIfIndex, 0, outIPs, maxIPs);
 }
 
 static int is_literal_or_localhost(const char *name) {
@@ -639,7 +672,9 @@ static uint16_t parse_port_str(const char *svc) {
 
 static INT WSAAPI Hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const ADDRINFOA *pHints, PADDRINFOA *ppResult) {
     refresh_live_state();
-    if (g_mode != MODE_POOL1 || g_tunIfIndex == 0 || g_tunIP == 0 || is_literal_or_localhost(pNodeName)) {
+    int isMode1 = (g_mode == MODE_POOL1 && g_tunIfIndex != 0 && g_tunIP != 0);
+    int isMode2 = (g_mode == MODE_POOL2 && g_physIfIndex != 0);
+    if ((!isMode1 && !isMode2) || is_literal_or_localhost(pNodeName)) {
         return orig_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
     }
     if (pHints && pHints->ai_family == AF_INET6) {
@@ -647,11 +682,17 @@ static INT WSAAPI Hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const AD
         return WSAHOST_NOT_FOUND;
     }
     if (!ppResult) return WSAEINVAL;
-    *ppResult = NULL;
 
     uint32_t ips[8];
-    int n = resolve_dns_over_tun(pNodeName, ips, 8);
-    if (n <= 0) return WSAHOST_NOT_FOUND;
+    int n = isMode1 ? resolve_dns_over_tun(pNodeName, ips, 8) : resolve_dns_over_phys(pNodeName, ips, 8);
+    if (n <= 0) {
+        if (isMode2) {
+            return orig_getaddrinfo(pNodeName, pServiceName, pHints, ppResult);
+        }
+        *ppResult = NULL;
+        return WSAHOST_NOT_FOUND;
+    }
+    *ppResult = NULL;
 
     uint16_t port = parse_port_str(pServiceName);
     int socktype = pHints ? pHints->ai_socktype : SOCK_STREAM;
@@ -681,7 +722,9 @@ static INT WSAAPI Hook_getaddrinfo(PCSTR pNodeName, PCSTR pServiceName, const AD
 
 static INT WSAAPI Hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const ADDRINFOW *pHints, PADDRINFOW *ppResult) {
     refresh_live_state();
-    if (g_mode != MODE_POOL1 || g_tunIfIndex == 0 || g_tunIP == 0 || !pNodeName) {
+    int isMode1 = (g_mode == MODE_POOL1 && g_tunIfIndex != 0 && g_tunIP != 0);
+    int isMode2 = (g_mode == MODE_POOL2 && g_physIfIndex != 0);
+    if ((!isMode1 && !isMode2) || !pNodeName) {
         return orig_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
     }
     char hostUtf8[256];
@@ -700,11 +743,17 @@ static INT WSAAPI Hook_GetAddrInfoW(PCWSTR pNodeName, PCWSTR pServiceName, const
         return WSAHOST_NOT_FOUND;
     }
     if (!ppResult) return WSAEINVAL;
-    *ppResult = NULL;
 
     uint32_t ips[8];
-    int n = resolve_dns_over_tun(hostUtf8, ips, 8);
-    if (n <= 0) return WSAHOST_NOT_FOUND;
+    int n = isMode1 ? resolve_dns_over_tun(hostUtf8, ips, 8) : resolve_dns_over_phys(hostUtf8, ips, 8);
+    if (n <= 0) {
+        if (isMode2) {
+            return orig_GetAddrInfoW(pNodeName, pServiceName, pHints, ppResult);
+        }
+        *ppResult = NULL;
+        return WSAHOST_NOT_FOUND;
+    }
+    *ppResult = NULL;
 
     uint16_t port = parse_port_str(svcUtf8);
     int socktype = pHints ? pHints->ai_socktype : SOCK_STREAM;
@@ -739,7 +788,9 @@ static INT WSAAPI Hook_GetAddrInfoExW(
     LPLOOKUPSERVICE_COMPLETION_ROUTINE lpCompletionRoutine, LPHANDLE lpNameHandle
 ) {
     refresh_live_state();
-    if (g_mode != MODE_POOL1 || !pName || lpOverlapped != NULL || lpCompletionRoutine != NULL || g_tunIfIndex == 0 || g_tunIP == 0) {
+    int isMode1 = (g_mode == MODE_POOL1 && g_tunIfIndex != 0 && g_tunIP != 0);
+    int isMode2 = (g_mode == MODE_POOL2 && g_physIfIndex != 0);
+    if ((!isMode1 && !isMode2) || !pName || lpOverlapped != NULL || lpCompletionRoutine != NULL) {
         return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     }
     char hostUtf8[256];
@@ -759,12 +810,19 @@ static INT WSAAPI Hook_GetAddrInfoExW(
         return WSAHOST_NOT_FOUND;
     }
     if (!ppResult) return WSAEINVAL;
-    *ppResult = NULL;
-    if (lpNameHandle) *lpNameHandle = NULL;
 
     uint32_t ips[8];
-    int n = resolve_dns_over_tun(hostUtf8, ips, 8);
-    if (n <= 0) return WSAHOST_NOT_FOUND;
+    int n = isMode1 ? resolve_dns_over_tun(hostUtf8, ips, 8) : resolve_dns_over_phys(hostUtf8, ips, 8);
+    if (n <= 0) {
+        if (isMode2) {
+            return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
+        }
+        *ppResult = NULL;
+        if (lpNameHandle) *lpNameHandle = NULL;
+        return WSAHOST_NOT_FOUND;
+    }
+    *ppResult = NULL;
+    if (lpNameHandle) *lpNameHandle = NULL;
 
     uint16_t port = parse_port_str(svcUtf8);
     int socktype = pHints ? pHints->ai_socktype : SOCK_STREAM;

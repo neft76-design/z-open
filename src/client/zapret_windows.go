@@ -376,7 +376,7 @@ func (a *NexusApp) CheckZapretUpdate() (ZapretUpdateInfo, error) {
 		a.storeZapretUpdate(info)
 		return info, err
 	}
-	req.Header.Set("User-Agent", "Z-Open/1.0.0")
+	req.Header.Set("User-Agent", "Z-Open/"+AppVersion)
 	req.Header.Set("Accept", "application/vnd.github+json")
 
 	client := &http.Client{Timeout: 14 * time.Second}
@@ -776,7 +776,7 @@ func downloadFileWithSHA256(rawURL, dstPath string, timeout time.Duration) (stri
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "Z-Open/1.0.0")
+	req.Header.Set("User-Agent", "Z-Open/"+AppVersion)
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {

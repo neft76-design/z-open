@@ -5,6 +5,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -271,14 +272,16 @@ func stopExistingServiceAndWorkers(installDir string) {
 	}
 	for _, svc := range candidates {
 		if st, err := os.Stat(svc); err == nil && !st.IsDir() {
-			cmd := exec.Command(svc, "--mode=uninstall", "--remove-barrier")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			cmd := exec.CommandContext(ctx, svc, "--mode=uninstall", "--remove-barrier")
 			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 			_ = cmd.Run()
+			cancel()
 			break
 		}
 	}
-	terminateProcessesInDirs([]string{"snc-client.exe", "xray.exe", "snc-singbox.exe", "winws.exe", "winws2.exe"}, installDir, legacyInstallDir, defaultDataDir)
-	time.Sleep(400 * time.Millisecond)
+	terminateProcessesInDirs([]string{"snc-client.exe", "snc-service.exe", "xray.exe", "snc-singbox.exe", "winws.exe", "winws2.exe"}, installDir, legacyInstallDir, defaultDataDir)
+	time.Sleep(600 * time.Millisecond)
 }
 
 // cleanupLegacySNCNexus removes leftover SNC Nexus installation directory, shortcuts, and Uninstall key
@@ -316,7 +319,7 @@ func writeUninstallRegistry(installDir, uninstallerPath string) error {
 	defer k.Close()
 	clientIcon := filepath.Join(installDir, clientExeName)
 	_ = k.SetStringValue("DisplayName", "Z Open — Изолированный VPN и DPI-Direct")
-	_ = k.SetStringValue("DisplayVersion", "1.0.0")
+	_ = k.SetStringValue("DisplayVersion", "1.0.1")
 	_ = k.SetStringValue("Publisher", "Vivaldi")
 	_ = k.SetStringValue("InstallLocation", installDir)
 	_ = k.SetStringValue("DisplayIcon", clientIcon)

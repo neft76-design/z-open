@@ -313,7 +313,7 @@ func (v *VaultStore) ImportSubscriptionURL(rawURL string) (ImportResult, error) 
 	if err != nil {
 		return ImportResult{}, err
 	}
-	req.Header.Set("User-Agent", "Z-Open/1.0.0")
+	req.Header.Set("User-Agent", "Z-Open/"+AppVersion)
 	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	if err != nil {
 		return ImportResult{}, fmt.Errorf("ошибка загрузки подписки: %w", err)

@@ -135,16 +135,42 @@ export default function App() {
         }
       }
       const nextRates = {}
+      const totalVpnDeltaBytes = (s.pools || []).reduce((acc, pool) => {
+        const total = (pool.tx_bytes || 0) + (pool.rx_bytes || 0)
+        const old = prevTrafficRef.current[pool.id]
+        if (old === undefined || total < old) return acc
+        return acc + (total - old)
+      }, 0)
+
       setHistoryMap((prev) => {
         const next = { ...prev }
         for (const pool of s.pools || []) {
           const total = (pool.tx_bytes || 0) + (pool.rx_bytes || 0)
-          const old = prevTrafficRef.current[pool.id] ?? total
-          const deltaKB = Math.max(0, Math.round((total - old) / 1024))
+          const old = prevTrafficRef.current[pool.id]
+          const deltaBytes = old === undefined || total < old ? 0 : total - old
+          const deltaKB = Math.max(0, Math.round(deltaBytes / 1024))
           prevTrafficRef.current[pool.id] = total
           nextRates[pool.id] = Math.round(deltaKB / 2)
           const arr = next[pool.id] ? [...next[pool.id], deltaKB] : [0, 0, 0, deltaKB]
           next[pool.id] = arr.slice(-18)
+        }
+
+        const nh = s.network_health
+        if (nh && nh.uplink_online) {
+          const rawTotal = (nh.uplink_tx_bytes || 0) + (nh.uplink_rx_bytes || 0)
+          const prevRaw = prevTrafficRef.current.__directRaw
+          let directDelta = 0
+          if (prevRaw !== undefined && rawTotal >= prevRaw) {
+            const rawDelta = rawTotal - prevRaw
+            directDelta = s.service_running ? Math.max(0, rawDelta - totalVpnDeltaBytes) : rawDelta
+          }
+          prevTrafficRef.current.__directRaw = rawTotal
+          const directKB = Math.max(0, Math.round(directDelta / 1024))
+          nextRates.__direct = Math.round(directKB / 2)
+          const arr = next.__direct ? [...next.__direct, directKB] : [0, 0, 0, directKB]
+          next.__direct = arr.slice(-18)
+        } else {
+          nextRates.__direct = 0
         }
         return next
       })
@@ -346,7 +372,7 @@ export default function App() {
                 Z OPEN
               </span>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 border border-slate-700 text-slate-300">
-                v{state?.app_version || '1.0.0'}
+                v{state?.app_version || '1.0.1'}
               </span>
               <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${
                 state?.service_running

@@ -25,7 +25,7 @@ import (
 
 const (
 	AppName              = "Z Open"
-	AppVersion           = "1.0.0"
+	AppVersion           = "1.0.1"
 	AppAuthor            = "Vivaldi"
 	AppRepoOwner         = "neft76-design"
 	AppRepoName          = "z-open"

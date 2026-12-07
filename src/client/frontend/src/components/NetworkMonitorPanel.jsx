@@ -16,10 +16,12 @@ import {
   Layers,
   Settings,
   Sparkles,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react'
 import Sparkline from './Sparkline'
 
-const ROW_H = 104
+const ROW_H = 108
 const ROW_GAP = 14
 
 function formatBytes(n) {
@@ -53,13 +55,31 @@ function getStatusMeta(status) {
     case 'active':
       return {
         label: 'АКТИВЕН',
+        endLabel: 'ОНЛАЙН',
         pill: 'bg-emerald-500/15 text-emerald-200 border-emerald-400/45',
         dot: 'bg-emerald-400 animate-pulse',
         cardBorder: 'border-cyan-400/40 shadow-[0_0_24px_rgba(34,211,238,0.08)]',
       }
+    case 'idle':
+      return {
+        label: 'ОНЛАЙН',
+        endLabel: 'ПРОСТОЙ',
+        pill: 'bg-teal-500/10 text-teal-200 border-teal-400/35',
+        dot: 'bg-teal-400',
+        cardBorder: 'border-teal-500/30',
+      }
+    case 'degraded':
+      return {
+        label: 'СБОЙ КАНАЛА',
+        endLabel: 'НЕТ ОТВЕТА',
+        pill: 'bg-amber-500/20 text-amber-200 border-amber-400/60',
+        dot: 'bg-amber-400 animate-ping',
+        cardBorder: 'border-amber-500/60 shadow-[0_0_24px_rgba(245,158,11,0.16)]',
+      }
     case 'blocked':
       return {
         label: 'WFP БЛОК',
+        endLabel: 'WFP БЛОК',
         pill: 'bg-rose-500/20 text-rose-200 border-rose-400/60',
         dot: 'bg-rose-400 animate-ping',
         cardBorder: 'border-rose-500/60 shadow-[0_0_24px_rgba(244,63,94,0.16)]',
@@ -67,6 +87,7 @@ function getStatusMeta(status) {
     case 'unavailable':
       return {
         label: 'НЕДОСТУПЕН',
+        endLabel: 'НЕДОСТУПЕН',
         pill: 'bg-rose-500/15 text-rose-300 border-rose-400/40',
         dot: 'bg-rose-400',
         cardBorder: 'border-rose-500/40',
@@ -74,6 +95,7 @@ function getStatusMeta(status) {
     default:
       return {
         label: 'ОЖИДАНИЕ',
+        endLabel: 'ВЫКЛ',
         pill: 'bg-slate-800/90 text-slate-400 border-slate-700',
         dot: 'bg-slate-500',
         cardBorder: 'border-slate-800/90 opacity-85',
@@ -96,6 +118,7 @@ export default function NetworkMonitorPanel({
   const svcRunning = Boolean(state?.service_running)
   const dpiOnly = Boolean(state?.dpi_direct_only_active)
   const uplink = state?.network_uplink || { online: false }
+  const health = state?.network_health || null
   const ks = state?.kill_switch || { mode: 'off', scope: 'none' }
   const wlTarget = (state?.whitelist_target || 'direct').toLowerCase()
   const z = state?.zapret || {}
@@ -122,25 +145,42 @@ export default function NetworkMonitorPanel({
           effectiveKSTriggered &&
           (blockedPoolSet.has(pid) || blockedPoolSet.has('system') || (ks.scope === 'strict_global' && isFirst))
 
+        const rateKBps = p.up && !p.paused ? Number(rateMap[p.id] || 0) : 0
+        const hasProbed = Boolean(p.last_checked_at)
+        const probeReachable = hasProbed ? Boolean(p.reachable) : Boolean(p.up && uplink.online)
+        const poolDegraded = Boolean(p.degraded)
+
         let status = 'standby'
         let subStatus = 'Отключён'
 
         if (!uplink.online) {
           status = isKSHit ? 'blocked' : 'unavailable'
           subStatus = isKSHit ? 'Kill-Switch заблокировал утечку' : 'Нет физического канала'
+        } else if (demoTriggered && !realTriggered && isKSHit) {
+          status = 'blocked'
+          subStatus = 'Демо: утечка мимо туннеля заблокирована WFP'
+        } else if (svcRunning && p.up && !p.paused && poolDegraded) {
+          status = 'degraded'
+          subStatus = p.health_error
+            ? `Проба не отвечает: ${p.health_error}`
+            : 'Туннель не отвечает · выполняется автовосстановление'
         } else if (isKSHit) {
           status = 'blocked'
-          subStatus = demoTriggered && !realTriggered
-            ? 'Демо: утечка мимо туннеля заблокирована WFP'
-            : p.paused
-              ? 'Пауза пула · WFP fail-closed активен'
-              : 'Туннель недоступен · трафик заблокирован WFP'
+          subStatus = p.paused
+            ? 'Пауза пула · WFP fail-closed активен'
+            : 'Туннель недоступен · трафик заблокирован WFP'
         } else if (dpiOnly || !vpnEnabled) {
           status = 'standby'
           subStatus = dpiOnly ? 'Режим «Только DPI-Direct»' : 'VPN-пулы отключены'
         } else if (svcRunning && p.up && !p.paused) {
-          status = 'active'
-          subStatus = sysWide && isFirst ? 'Вся система → TUN' : `${(p.apps || []).length} прил. → TUN`
+          if (!probeReachable && hasProbed) {
+            status = 'degraded'
+            subStatus = p.health_error ? `Проверка: ${p.health_error}` : 'Проверка доступности туннеля...'
+          } else {
+            status = rateKBps > 0 ? 'active' : 'idle'
+            const baseScope = sysWide && isFirst ? 'Вся система → TUN' : `${(p.apps || []).length} прил. → TUN`
+            subStatus = rateKBps > 0 ? `${baseScope} · поток идёт` : `${baseScope} · трафика сейчас нет`
+          }
         } else if (svcRunning && (!p.up || p.paused)) {
           status = ks.active ? 'blocked' : 'unavailable'
           subStatus = p.paused ? 'На паузе (fail-closed)' : 'Туннель не поднялся'
@@ -152,12 +192,33 @@ export default function NetworkMonitorPanel({
           subStatus = p.server_id ? 'Готов к запуску' : 'Сервер не выбран'
         }
 
-        const rateKBps = status === 'active' ? Number(rateMap[p.id] || 0) : 0
         const accent = POOL_COLOR_HEX[p.color] || '#22d3ee'
         const scopeLabel =
           sysWide && isFirst
             ? 'Вся система + зарубежные узлы'
             : `Точечно: ${(p.apps || []).length} прил.`
+
+        let endSub = 'Туннель выключен'
+        if (status === 'active') {
+          endSub = p.latency_ms > 0 ? `Пинг ${p.latency_ms} мс · трафик ${formatRate(rateKBps)}` : 'Зарубежный IP · поток активен'
+        } else if (status === 'idle') {
+          endSub = p.latency_ms > 0 ? `Пинг ${p.latency_ms} мс · нет активного обмена` : 'Связь готова · нет трафика'
+        } else if (status === 'degraded') {
+          endSub = p.health_error ? `Нет ответа: ${p.health_error}` : 'Нет ответа от узла'
+        } else if (status === 'blocked') {
+          endSub = 'Доступ заблокирован WFP'
+        } else if (status === 'unavailable') {
+          endSub = 'Узел недоступен'
+        }
+
+        const colorHex =
+          status === 'blocked' || status === 'unavailable'
+            ? '#f43f5e'
+            : status === 'degraded'
+              ? '#f59e0b'
+              : status === 'active' || status === 'idle'
+                ? accent
+                : '#64748b'
 
         list.push({
           id: p.id,
@@ -169,19 +230,14 @@ export default function NetworkMonitorPanel({
           subStatus,
           status,
           rateKBps,
+          latencyMs: p.latency_ms || 0,
           totalBytes: (p.tx_bytes || 0) + (p.rx_bytes || 0),
           txBytes: p.tx_bytes || 0,
           rxBytes: p.rx_bytes || 0,
           history: historyMap[p.id] || [0, 0, 0, 0],
           endpointTitle: `VPN-сервер · ${p.server_name || 'Зарубежный узел'}`,
-          endpointSub: status === 'active'
-            ? (p.strict_vpn ? 'Зарубежный IP · 100% VPN' : 'Зарубежный IP · туннель')
-            : status === 'blocked'
-              ? 'Доступ заблокирован WFP'
-              : status === 'unavailable'
-                ? 'Узел недоступен'
-                : 'Туннель выключен',
-          colorHex: status === 'blocked' || status === 'unavailable' ? '#f43f5e' : status === 'active' ? accent : '#64748b',
+          endpointSub: endSub,
+          colorHex,
           strictVpn: Boolean(p.strict_vpn),
         })
       }
@@ -195,17 +251,21 @@ export default function NetworkMonitorPanel({
         subStatus: 'Не сконфигурирован',
         status: 'standby',
         rateKBps: 0,
+        latencyMs: 0,
         endpointTitle: 'VPN-сервер',
         endpointSub: 'Не подключён',
         colorHex: '#64748b',
       })
     }
 
-    // Route 2: DIRECT / Russian White List
+    // Route 2: DIRECT / Russian White List — driven by real NIC telemetry & DNS reachability
     const wlActiveApps = (state?.whitelist_apps || []).filter(
       (a) => a.installed && !a.excluded && a.effective_pool === 'direct',
     ).length
     const directAppsCount = (state?.direct_apps || []).length
+    const directRateKBps = Number(rateMap.__direct || 0)
+    const directReachable = health ? Boolean(health.direct_reachable) : Boolean(uplink.online)
+    const directLatencyMs = health ? Number(health.direct_latency_ms || 0) : 0
     const strictKSBlockedDirect =
       effectiveKSTriggered &&
       ks.scope === 'strict_global' &&
@@ -225,11 +285,19 @@ export default function NetworkMonitorPanel({
       directSub = 'Строгий Kill-Switch без DIRECT-правил'
       directEndpointSub = 'Блокировано WFP'
     } else if (!svcRunning || wlTarget === 'direct' || directAppsCount > 0 || !sysWide) {
-      directStatus = 'active'
-      directSub = svcRunning
-        ? `.ru / .рф · прил. РФ: ${wlActiveApps + directAppsCount}`
-        : 'Штатный прямой выход Windows'
-      directEndpointSub = 'Прямой канал (РФ IP)'
+      if (health && health.checked_at && !directReachable) {
+        directStatus = 'degraded'
+        directSub = health.direct_error ? `Прямой DNS не отвечает: ${health.direct_error}` : 'Прямой канал не отвечает'
+        directEndpointSub = 'Нет ответа от 77.88.8.8 / 8.8.8.8'
+      } else {
+        directStatus = directRateKBps > 0 ? 'active' : 'idle'
+        directSub = svcRunning
+          ? `.ru / .рф · прил. РФ: ${wlActiveApps + directAppsCount}`
+          : 'Штатный прямой выход Windows'
+        directEndpointSub = directLatencyMs > 0
+          ? `Пинг ${directLatencyMs} мс · РФ / DIRECT`
+          : 'Прямой канал (РФ IP)'
+      }
     } else {
       directStatus = 'standby'
       directSub = `Белый список направлен в ${wlTarget.toUpperCase()}`
@@ -242,15 +310,31 @@ export default function NetworkMonitorPanel({
       title: 'DIRECT · Белый список РФ',
       badge: uplink.name ? `NIC: ${uplink.name}` : 'Физический канал',
       meta: directSub,
-      subStatus: directStatus === 'active' ? 'Прямой обход мимо TUN' : directSub,
+      subStatus:
+        directStatus === 'active'
+          ? `Прямой поток мимо TUN · ${formatRate(directRateKBps)}`
+          : directStatus === 'idle'
+            ? 'Канал готов · сейчас без прямого трафика'
+            : directSub,
       status: directStatus,
-      rateKBps: directStatus === 'active' ? 4 : 0,
+      rateKBps: directRateKBps,
+      latencyMs: directLatencyMs,
+      history: historyMap.__direct || [0, 0, 0, 0],
+      txBytes: health?.uplink_tx_bytes || 0,
+      rxBytes: health?.uplink_rx_bytes || 0,
       endpointTitle: 'Российские сервисы (РФ / .ru)',
       endpointSub: directEndpointSub,
-      colorHex: directStatus === 'active' ? '#10b981' : directStatus === 'blocked' || directStatus === 'unavailable' ? '#f43f5e' : '#64748b',
+      colorHex:
+        directStatus === 'active' || directStatus === 'idle'
+          ? '#10b981'
+          : directStatus === 'degraded'
+            ? '#f59e0b'
+            : directStatus === 'blocked' || directStatus === 'unavailable'
+              ? '#f43f5e'
+              : '#64748b',
     })
 
-    // Route 3: DPI-Direct (Zapret / Flowseal)
+    // Route 3: DPI-Direct (Zapret / Flowseal) — reflects real winws/WinDivert state (no fake rate)
     const dpiRunning = Boolean(z.runtime?.running)
     const dpiDomainsCount = (z.domains || []).length
     const dpiHasError = Boolean(z.runtime?.last_error) || (z.enabled && !z.installed)
@@ -263,9 +347,10 @@ export default function NetworkMonitorPanel({
       dpiMeta = 'Нет физического канала для --wf-iface'
       dpiEndSub = 'Канал недоступен'
     } else if (dpiRunning) {
-      dpiStatus = 'active'
+      // DPI-Direct relies on physical NIC + WinDivert; show active stream when direct NIC carries traffic or idle when quiet
+      dpiStatus = directRateKBps > 0 ? 'active' : 'idle'
       dpiMeta = `${z.runtime?.strategy_name || z.strategy_id || 'Flowseal'} · доменов: ${dpiDomainsCount}`
-      dpiEndSub = `Обход DPI активен (${z.installed_version || 'Zapret'})`
+      dpiEndSub = `WinDivert активен (${z.installed_version || 'Zapret'})`
     } else if (dpiHasError || (svcRunning && z.enabled && !dpiRunning)) {
       dpiStatus = 'unavailable'
       dpiMeta = z.runtime?.last_error || (!z.installed ? 'Компонент Zapret не скачан' : 'WinDivert/winws не запущен')
@@ -282,23 +367,34 @@ export default function NetworkMonitorPanel({
       title: 'DPI-Direct (Zapret / Flowseal)',
       badge: z.installed_version ? `Flowseal ${z.installed_version}` : 'WinDivert',
       meta: dpiMeta,
-      subStatus: dpiStatus === 'active' ? 'Параллельный канал без VPN' : dpiMeta,
+      subStatus:
+        dpiStatus === 'active'
+          ? 'Параллельный WinDivert-контур активен'
+          : dpiStatus === 'idle'
+            ? 'WinDivert на страже · трафика нет'
+            : dpiMeta,
       status: dpiStatus,
-      rateKBps: dpiStatus === 'active' ? 6 : 0,
+      rateKBps: 0,
+      latencyMs: 0,
       endpointTitle: 'YouTube · Discord (Обход DPI)',
       endpointSub: dpiEndSub,
-      colorHex: dpiStatus === 'active' ? '#f59e0b' : dpiStatus === 'unavailable' ? '#f43f5e' : '#64748b',
+      colorHex:
+        dpiStatus === 'active' || dpiStatus === 'idle'
+          ? '#f59e0b'
+          : dpiStatus === 'unavailable'
+            ? '#f43f5e'
+            : '#64748b',
     })
 
     return list
-  }, [state, rateMap, historyMap, uplink, ks, effectiveKSTriggered, demoTriggered, realTriggered, svcRunning, dpiOnly, vpnEnabled, sysWide, wlTarget, z, wfp])
+  }, [state, rateMap, historyMap, uplink, health, ks, effectiveKSTriggered, demoTriggered, realTriggered, svcRunning, dpiOnly, vpnEnabled, sysWide, wlTarget, z, wfp])
 
   const totalSvgHeight = routes.length * ROW_H + Math.max(0, routes.length - 1) * ROW_GAP
   const pcY = totalSvgHeight / 2
 
-  const activeCount = routes.filter((r) => r.status === 'active').length
+  const onlineCount = routes.filter((r) => r.status === 'active' || r.status === 'idle').length
   const totalVpnRateKBps = routes
-    .filter((r) => r.kind === 'vpn' && r.status === 'active')
+    .filter((r) => r.kind === 'vpn' && (r.status === 'active' || r.status === 'idle'))
     .reduce((acc, r) => acc + (r.rateKBps || 0), 0)
   const totalTxRx = routes
     .filter((r) => r.kind === 'vpn')
@@ -323,7 +419,7 @@ export default function NetworkMonitorPanel({
       {routes.map((r, idx) => {
         const cy = idx * (ROW_H + ROW_GAP) + ROW_H / 2
         const y1 = side === 'left' ? pcY : cy
-        const y2 = side === 'left' ? cy : cy
+        const y2 = cy
         const d =
           side === 'left'
             ? `M 0 ${y1} C 58 ${y1}, 62 ${y2}, 120 ${y2}`
@@ -361,6 +457,50 @@ export default function NetworkMonitorPanel({
               <circle r="2.6" fill={r.colorHex}>
                 <animateMotion path={d} dur={packetDur} begin={`${parseFloat(packetDur) / 2}s`} repeatCount="indefinite" />
               </circle>
+            </g>
+          )
+        }
+
+        if (r.status === 'idle') {
+          return (
+            <g key={`${side}-${r.id}`}>
+              <path
+                d={d}
+                fill="none"
+                stroke={r.colorHex}
+                strokeOpacity="0.16"
+                strokeWidth="4.5"
+                strokeLinecap="round"
+              />
+              <path
+                d={d}
+                fill="none"
+                stroke={r.colorHex}
+                strokeOpacity="0.65"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+              />
+            </g>
+          )
+        }
+
+        if (r.status === 'degraded') {
+          const midX = 60
+          const midY = (y1 + y2) / 2
+          return (
+            <g key={`${side}-${r.id}`} className="route-error-pulse">
+              <path
+                d={d}
+                fill="none"
+                stroke="#f59e0b"
+                strokeOpacity="0.7"
+                strokeWidth="2.2"
+                strokeDasharray="5 5"
+                strokeLinecap="round"
+              />
+              <circle cx={midX} cy={midY} r="7" fill="#451a03" stroke="#fbbf24" strokeWidth="1.6" />
+              <line x1={midX} y1={midY - 3.2} x2={midX} y2={midY + 0.8} stroke="#fef3c7" strokeWidth="1.6" strokeLinecap="round" />
+              <circle cx={midX} cy={midY + 3.0} r="0.9" fill="#fef3c7" />
             </g>
           )
         }
@@ -433,6 +573,12 @@ export default function NetworkMonitorPanel({
     </svg>
   )
 
+  const ephLimit = health?.ephemeral_limit || 16384
+  const tcpUsed = health?.ephemeral_tcp_used || 0
+  const udpUsed = health?.ephemeral_udp_used || 0
+  const portWarn = Boolean(health?.port_pressure_warning)
+  const isDegradedBanner = !demoTriggered && ks.mode === 'degraded'
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -445,11 +591,11 @@ export default function NetworkMonitorPanel({
             </h2>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              LIVE · 2с
+              РЕАЛЬНЫЕ ПРОБЫ · 2с
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Живая карта маршрутизации от вашего ПК через VPN-пулы, прямой канал РФ (DIRECT) и обход DPI к внешним направлениям
+            Реальное состояние физического канала, реальная скорость TX/RX, пинг (DNS/TCP), маршруты обхода и нагрузка на порты Windows
           </p>
         </div>
 
@@ -463,7 +609,7 @@ export default function NetworkMonitorPanel({
           }`}
         >
           <Sparkles className="w-3.5 h-3.5 text-rose-300" />
-          {demoTriggered ? 'Остановить тест Kill-Switch' : 'Тест анимации Kill-Switch (6с)'}
+          {demoTriggered ? 'Остановить тест Kill-Switch' : 'Предпросмотр Kill-Switch (6с)'}
         </button>
       </div>
 
@@ -477,18 +623,20 @@ export default function NetworkMonitorPanel({
           <div className={`text-sm font-semibold truncate ${uplink.online ? 'text-emerald-300' : 'text-rose-300'}`}>
             {uplink.online ? (uplink.name || `Адаптер #${uplink.if_index}`) : 'Офлайн / не найден'}
           </div>
-          <div className="text-[10px] font-mono text-slate-400">
-            {sysWide ? 'Глобальный VPN · 0.0.0.0/1' : 'Точечный режим по приложениям'}
+          <div className="text-[10px] font-mono text-slate-400 truncate">
+            {health?.uplink_gateway
+              ? `Шлюз ${health.uplink_gateway} · ${sysWide ? '0.0.0.0/1' : 'Точечный'}`
+              : (sysWide ? 'Глобальный VPN · 0.0.0.0/1' : 'Точечный режим')}
           </div>
         </div>
 
         <div className="glass-card rounded-2xl p-3.5 border border-slate-800 space-y-1">
           <div className="text-[11px] text-slate-400 flex items-center justify-between">
-            <span>Активные маршруты</span>
+            <span>Доступные маршруты</span>
             <Layers className="w-3.5 h-3.5 text-cyan-400" />
           </div>
           <div className="text-sm font-semibold font-mono text-white">
-            {activeCount} <span className="text-slate-500">/ {routes.length}</span>
+            {onlineCount} <span className="text-slate-500">/ {routes.length}</span>
           </div>
           <div className="flex items-center gap-1.5 pt-0.5">
             {routes.map((r) => (
@@ -498,9 +646,13 @@ export default function NetworkMonitorPanel({
                 className={`w-2 h-2 rounded-full ${
                   r.status === 'active'
                     ? 'bg-emerald-400 animate-pulse'
-                    : r.status === 'blocked' || r.status === 'unavailable'
-                      ? 'bg-rose-400'
-                      : 'bg-slate-600'
+                    : r.status === 'idle'
+                      ? 'bg-teal-400'
+                      : r.status === 'degraded'
+                        ? 'bg-amber-400 animate-ping'
+                        : r.status === 'blocked' || r.status === 'unavailable'
+                          ? 'bg-rose-400'
+                          : 'bg-slate-600'
                 }`}
               />
             ))}
@@ -521,16 +673,18 @@ export default function NetworkMonitorPanel({
         </div>
 
         <div className={`glass-card rounded-2xl p-3.5 border space-y-1 ${
-          effectiveKSTriggered
-            ? 'border-rose-500/60 bg-rose-950/30'
-            : ks.active
-              ? 'border-emerald-500/35'
-              : 'border-slate-800'
+          isDegradedBanner
+            ? 'border-amber-500/60 bg-amber-950/30'
+            : effectiveKSTriggered
+              ? 'border-rose-500/60 bg-rose-950/30'
+              : ks.active
+                ? 'border-emerald-500/35'
+                : 'border-slate-800'
         }`}>
           <div className="text-[11px] text-slate-400 flex items-center justify-between">
             <span>Защита Kill-Switch</span>
             {effectiveKSTriggered ? (
-              <ShieldAlert className="w-3.5 h-3.5 text-rose-400 animate-pulse" />
+              <ShieldAlert className={`w-3.5 h-3.5 animate-pulse ${isDegradedBanner ? 'text-amber-400' : 'text-rose-400'}`} />
             ) : ks.active ? (
               <Lock className="w-3.5 h-3.5 text-emerald-400" />
             ) : (
@@ -538,13 +692,86 @@ export default function NetworkMonitorPanel({
             )}
           </div>
           <div className={`text-sm font-semibold font-mono ${
-            effectiveKSTriggered ? 'text-rose-200' : ks.active ? 'text-emerald-200' : 'text-slate-400'
+            isDegradedBanner ? 'text-amber-200' : effectiveKSTriggered ? 'text-rose-200' : ks.active ? 'text-emerald-200' : 'text-slate-400'
           }`}>
-            {effectiveKSTriggered ? 'СРАБОТАЛ БЛОК' : ks.active ? 'НА СТРАЖЕ' : 'ВЫКЛЮЧЕН'}
+            {isDegradedBanner ? 'СБОЙ ТУННЕЛЯ' : effectiveKSTriggered ? 'СРАБОТАЛ БЛОК' : ks.active ? 'НА СТРАЖЕ' : 'ВЫКЛЮЧЕН'}
           </div>
           <div className="text-[10px] font-mono text-slate-400">
             BOOT={wfp.boottime_filters || 0} · PERSIST={wfp.persistent_filters || 0} · TUN={wfp.tunnel_filters || 0}
           </div>
+        </div>
+      </div>
+
+      {/* Live Diagnostics Strip (Real Direct DNS Ping, /32 Routes, Ephemeral Ports, Auto-Heal) */}
+      <div className="glass-card rounded-2xl px-4 py-3 border border-slate-800/90 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono">
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center gap-1.5">
+            <span className={`w-2 h-2 rounded-full ${
+              !health
+                ? 'bg-slate-600'
+                : health.direct_reachable
+                  ? 'bg-emerald-400'
+                  : 'bg-rose-400 animate-pulse'
+            }`} />
+            <span className="text-slate-400">Прямой DNS (77.88.8.8):</span>
+            <span className={health?.direct_reachable ? 'text-emerald-300 font-semibold' : 'text-rose-300 font-semibold'}>
+              {!health
+                ? 'опрос...'
+                : health.direct_reachable
+                  ? `${health.direct_latency_ms} мс`
+                  : 'недоступен'}
+            </span>
+          </div>
+
+          <span className="text-slate-700">|</span>
+
+          <div className="flex items-center gap-1.5">
+            <span className={`w-2 h-2 rounded-full ${
+              !sysWide || !svcRunning
+                ? 'bg-slate-600'
+                : health?.bypass_routes_ok
+                  ? 'bg-emerald-400'
+                  : 'bg-amber-400 animate-ping'
+            }`} />
+            <span className="text-slate-400">/32 маршруты обхода:</span>
+            <span className={
+              !sysWide || !svcRunning
+                ? 'text-slate-400'
+                : health?.bypass_routes_ok
+                  ? 'text-emerald-300'
+                  : 'text-amber-300 font-semibold'
+            }>
+              {!svcRunning ? 'служба выкл' : !sysWide ? 'не требуются' : health?.bypass_routes_ok ? 'OK' : 'восстанавливаются'}
+            </span>
+          </div>
+
+          <span className="text-slate-700">|</span>
+
+          <div className="flex items-center gap-1.5">
+            {portWarn && <AlertTriangle className="w-3.5 h-3.5 text-rose-400 animate-pulse" />}
+            <span className="text-slate-400">Порты Windows:</span>
+            <span className={portWarn ? 'text-rose-300 font-semibold' : 'text-slate-200'}>
+              TCP {tcpUsed}/{ephLimit} · UDP {udpUsed}/{ephLimit}
+            </span>
+            {portWarn && (
+              <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[10px] text-rose-200">
+                ПЕРЕГРУЗКА ПОРТОВ
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-slate-400">
+          {svcRunning && (
+            <span className={`flex items-center gap-1.5 ${(health?.auto_heal_count || 0) > 0 ? 'text-cyan-300' : 'text-slate-400'}`}>
+              <RefreshCw className="w-3 h-3" />
+              Автовосстановлений: <span className="font-semibold text-white">{health?.auto_heal_count || 0}</span>
+              {health?.last_heal_reason ? ` (${health.last_heal_at}: ${health.last_heal_reason})` : ''}
+            </span>
+          )}
+          {health?.checked_at && (
+            <span className="text-[10px] text-slate-500">проба {health.checked_at}</span>
+          )}
         </div>
       </div>
 
@@ -567,11 +794,13 @@ export default function NetworkMonitorPanel({
             {/* Left Column: PC Source Hub */}
             <div className="h-full flex items-center justify-center">
               <div className={`w-full rounded-2xl p-4 border glass-panel flex flex-col items-center text-center gap-2 transition ${
-                effectiveKSTriggered
-                  ? 'border-rose-400/60 shadow-[0_0_24px_rgba(244,63,94,0.2)]'
-                  : uplink.online
-                    ? 'border-cyan-400/45 shadow-[0_0_24px_rgba(34,211,238,0.12)]'
-                    : 'border-rose-500/40'
+                isDegradedBanner
+                  ? 'border-amber-400/60 shadow-[0_0_24px_rgba(245,158,11,0.18)]'
+                  : effectiveKSTriggered
+                    ? 'border-rose-400/60 shadow-[0_0_24px_rgba(244,63,94,0.2)]'
+                    : uplink.online
+                      ? 'border-cyan-400/45 shadow-[0_0_24px_rgba(34,211,238,0.12)]'
+                      : 'border-rose-500/40'
               }`}>
                 <div className="relative w-11 h-11 rounded-2xl bg-slate-900/90 border border-slate-700 flex items-center justify-center">
                   <Monitor className={`w-6 h-6 ${uplink.online ? 'text-cyan-300' : 'text-rose-300'}`} />
@@ -622,6 +851,11 @@ export default function NetworkMonitorPanel({
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700/80 text-slate-300 shrink-0">
                           {r.badge}
                         </span>
+                        {r.latencyMs > 0 && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-500/35 text-emerald-200 shrink-0">
+                            {r.latencyMs} мс
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -653,18 +887,18 @@ export default function NetworkMonitorPanel({
                       <span className="text-[10px] font-mono text-slate-400 truncate">
                         {r.subStatus}
                       </span>
-                      {r.kind === 'vpn' ? (
+                      {r.kind === 'vpn' || r.kind === 'direct' ? (
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[10px] font-mono text-cyan-300">
+                          <span className={`text-[10px] font-mono ${r.kind === 'direct' ? 'text-emerald-300' : 'text-cyan-300'}`}>
                             {formatRate(r.rateKBps)}
                           </span>
                           <div className="w-20">
-                            <Sparkline points={r.history} color={r.pool.color || 'cyan'} />
+                            <Sparkline points={r.history} color={r.kind === 'direct' ? 'emerald' : (r.pool?.color || 'cyan')} />
                           </div>
                         </div>
                       ) : (
                         <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                          {r.kind === 'direct' ? 'Физический uplink' : 'WinDivert L3'}
+                          WinDivert L3
                         </span>
                       )}
                     </div>
@@ -693,7 +927,7 @@ export default function NetworkMonitorPanel({
                       </div>
                       <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${sm.pill}`}>
                         <span className={`w-1.5 h-1.5 rounded-full ${sm.dot}`} />
-                        {r.status === 'active' ? 'ОНЛАЙН' : sm.label}
+                        {sm.endLabel}
                       </span>
                     </div>
 
@@ -712,16 +946,19 @@ export default function NetworkMonitorPanel({
         <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-400">
           <div className="flex flex-wrap items-center gap-4 font-mono text-[10px]">
             <span className="flex items-center gap-1.5 text-cyan-200">
-              <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" /> Активный поток пакетов
+              <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" /> Реальный поток &gt; 0 KB/s
+            </span>
+            <span className="flex items-center gap-1.5 text-teal-200">
+              <span className="w-2.5 h-2.5 rounded-full bg-teal-400" /> Онлайн · простой (0 KB/s)
+            </span>
+            <span className="flex items-center gap-1.5 text-amber-200">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-400" /> Сбой пробы / автолечение
             </span>
             <span className="flex items-center gap-1.5 text-rose-200">
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500" /> WFP Kill-Switch / барьер
-            </span>
-            <span className="flex items-center gap-1.5 text-rose-300">
-              <span className="w-2.5 h-2.5 rounded-full border border-rose-400 bg-rose-950" /> Недоступен
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-500" /> WFP блок / недоступен
             </span>
             <span className="flex items-center gap-1.5 text-slate-400">
-              <span className="w-2.5 h-2.5 rounded-full bg-slate-600" /> В ожидании / выкл
+              <span className="w-2.5 h-2.5 rounded-full bg-slate-600" /> Выкл
             </span>
           </div>
 

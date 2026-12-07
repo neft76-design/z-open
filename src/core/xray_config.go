@@ -227,11 +227,14 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 	}
 
 	uplinkIface := strings.TrimSpace(opts.UplinkInterface)
-	if uplinkIface != "" {
-		streamSettings["sockopt"] = map[string]any{
-			"interface": uplinkIface,
-		}
+	sockopt := map[string]any{
+		"tcpKeepAliveIdle":     30,
+		"tcpKeepAliveInterval": 15,
 	}
+	if uplinkIface != "" {
+		sockopt["interface"] = uplinkIface
+	}
+	streamSettings["sockopt"] = sockopt
 
 	selfID := strings.ToLower(strings.TrimSpace(selfPoolID))
 	if selfID == "" {
@@ -520,6 +523,16 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 	cfg := map[string]any{
 		"log": map[string]any{
 			"loglevel": "warning",
+		},
+		"policy": map[string]any{
+			"levels": map[string]any{
+				"0": map[string]any{
+					"handshake":    8,
+					"connIdle":     120,
+					"uplinkOnly":   2,
+					"downlinkOnly": 5,
+				},
+			},
 		},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,

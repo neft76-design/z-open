@@ -72,6 +72,16 @@ func NewZapretManager(pol *core.PoolPolicy, physIfIndex int, allVpnIPs []string)
 	return zm
 }
 
+// UpdatePhysicalUplink updates the physical NIC index used by subsequent winws/winws2 launches.
+func (z *ZapretManager) UpdatePhysicalUplink(ifIndex int) {
+	if z == nil || ifIndex <= 0 {
+		return
+	}
+	z.mu.Lock()
+	z.physIfIndex = ifIndex
+	z.mu.Unlock()
+}
+
 // Start launches winws.exe if DPI-Direct is enabled in policy.
 func (z *ZapretManager) Start() error {
 	z.mu.Lock()

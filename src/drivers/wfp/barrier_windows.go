@@ -590,6 +590,48 @@ func (m *Manager) ActivatePoolTunnelPermits(pool core.VpnPoolSpec, tunLUID uint6
 		}
 	}
 
+	// Service liveness probe permit: allow snc-service.exe -> 1.1.1.1/32 on this pool's TUN at weight 12
+	// so tunnel health probing works in Selective Mode without relaxing non-owner app isolation.
+	if svcExe, sErr := os.Executable(); sErr == nil && strings.EqualFold(filepath.Base(svcExe), "snc-service.exe") {
+		if svcBlob, bErr := fwpmGetAppIdFromFileName(svcExe); bErr == nil {
+			blobsToFree = append(blobsToFree, svcBlob)
+			if dnsAddrU32, okDNS := IPv4ToHostUint32(net.ParseIP("1.1.1.1")); okDNS {
+				dnsMask := &FWP_V4_ADDR_AND_MASK{Addr: dnsAddrU32, Mask: 0xFFFFFFFF}
+				probeCond := []FWPM_FILTER_CONDITION0{
+					{
+						FieldKey:  FWPM_CONDITION_ALE_APP_ID,
+						MatchType: FWP_MATCH_EQUAL,
+						ConditionValue: FWP_CONDITION_VALUE0{
+							Type:  FWP_BYTE_BLOB_TYPE,
+							Value: uintptr(unsafe.Pointer(svcBlob)),
+						},
+					},
+					{
+						FieldKey:  FWPM_CONDITION_IP_LOCAL_INTERFACE,
+						MatchType: FWP_MATCH_EQUAL,
+						ConditionValue: FWP_CONDITION_VALUE0{
+							Type:  FWP_UINT64,
+							Value: uintptr(unsafe.Pointer(&luidVal)),
+						},
+					},
+					{
+						FieldKey:  FWPM_CONDITION_IP_REMOTE_ADDRESS,
+						MatchType: FWP_MATCH_EQUAL,
+						ConditionValue: FWP_CONDITION_VALUE0{
+							Type:  FWP_V4_ADDR_MASK,
+							Value: uintptr(unsafe.Pointer(dnsMask)),
+						},
+					},
+				}
+				keepAlive = append(keepAlive, dnsMask, probeCond)
+				key := deterministicGUID(fmt.Sprintf("psvc-probe-perm|%s|%d", poolID, tunLUID))
+				if _, err := addFilterReturnID(engine, key, FWPM_FILTER_FLAG_NONE, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWP_ACTION_PERMIT, weightPool1Tun, "SNC Service TUN Liveness Probe Permit", probeCond); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	if err := fwpmTransactionCommit(engine); err != nil {
 		return err
 	}
@@ -1396,6 +1438,36 @@ func applyGlobalIPv6LeakShield(engine uintptr, keepAlive *[]any) error {
 				if err := addFilter(engine, key, flag, layer, FWP_ACTION_PERMIT, weightGlobalSafePermit, "SNC Local IPv6 Permit", cond); err != nil {
 					return err
 				}
+			}
+		}
+	}
+
+	// Block DNS over IPv6 (UDP/TCP 53, including fe80::1 router RA DNS) above weightGlobalSafePermit
+	// so Windows Dnscache never collects AAAA records for global IPv6 endpoints blocked by the leak shield.
+	for _, proto := range []uint8{IPPROTO_UDP, IPPROTO_TCP} {
+		dnsV6Cond := []FWPM_FILTER_CONDITION0{
+			{
+				FieldKey:  FWPM_CONDITION_IP_REMOTE_PORT,
+				MatchType: FWP_MATCH_EQUAL,
+				ConditionValue: FWP_CONDITION_VALUE0{
+					Type:  FWP_UINT16,
+					Value: uintptr(uint16(53)),
+				},
+			},
+			{
+				FieldKey:  FWPM_CONDITION_IP_PROTOCOL,
+				MatchType: FWP_MATCH_EQUAL,
+				ConditionValue: FWP_CONDITION_VALUE0{
+					Type:  FWP_UINT8,
+					Value: uintptr(proto),
+				},
+			},
+		}
+		*keepAlive = append(*keepAlive, dnsV6Cond)
+		for _, flag := range []uint32{FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT} {
+			key := deterministicGUID(fmt.Sprintf("sw-v6-dns-blk|%d|%d", flag, proto))
+			if err := addFilter(engine, key, flag, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWP_ACTION_BLOCK, weightXrayPermit, "SNC Block IPv6 DNS Leak", dnsV6Cond); err != nil {
+				return err
 			}
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -97,6 +98,13 @@ func (m *Manager) ApplyStaticBarriers(pol *core.PoolPolicy) error {
 
 	// Keep references alive until transaction commits.
 	var keepAlive []any
+	var blobsToFree []*FWP_BYTE_BLOB
+	defer func() {
+		for _, b := range blobsToFree {
+			p := b
+			fwpmFreeMemoryPtr(unsafe.Pointer(&p))
+		}
+	}()
 
 	seenEndpoints := make(map[endpointKey]bool)
 
@@ -105,11 +113,14 @@ func (m *Manager) ApplyStaticBarriers(pol *core.PoolPolicy) error {
 
 		// 1. Pool Apps -> BOOTTIME and PERSISTENT BLOCK (weight 2) on all 4 ALE layers.
 		for _, appPath := range pool.Apps {
-			appBlob, err := fwpmGetAppIdFromFileName(appPath)
+			appBlob, ok, err := fwpmGetOptionalAppId(appPath)
 			if err != nil {
-				return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", appPath, err)
+				return err
 			}
-			defer fwpmFreeMemoryPtr(unsafe.Pointer(&appBlob))
+			if !ok {
+				continue
+			}
+			blobsToFree = append(blobsToFree, appBlob)
 
 			cond := []FWPM_FILTER_CONDITION0{
 				{
@@ -466,9 +477,12 @@ func (m *Manager) ActivatePoolTunnelPermits(pool core.VpnPoolSpec, tunLUID uint6
 
 	// Owner pool apps: PERMIT ONLY on tunLUID (and companion tunLocalIP/32) at weight 12 (> weight 8 and weight 2).
 	for _, appPath := range pool.Apps {
-		appBlob, err := fwpmGetAppIdFromFileName(appPath)
+		appBlob, ok, err := fwpmGetOptionalAppId(appPath)
 		if err != nil {
-			return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", appPath, err)
+			return err
+		}
+		if !ok {
+			continue
 		}
 		blobsToFree = append(blobsToFree, appBlob)
 
@@ -711,14 +725,27 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 		}
 	}
 
-	addAppOnTun := func(tagPrefix, appPath, filterName string, action uint32, weight uint8) error {
+	addAppOnTun := func(tagPrefix, appPath, filterName string, action uint32, weight uint8, required bool) error {
 		trimmed := strings.TrimSpace(appPath)
 		if trimmed == "" {
 			return nil
 		}
-		appBlob, err := fwpmGetAppIdFromFileName(trimmed)
-		if err != nil {
-			return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
+		var appBlob *FWP_BYTE_BLOB
+		var err error
+		if required {
+			appBlob, err = fwpmGetAppIdFromFileName(trimmed)
+			if err != nil {
+				return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
+			}
+		} else {
+			var ok bool
+			appBlob, ok, err = fwpmGetOptionalAppId(trimmed)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
 		}
 		blobsToFree = append(blobsToFree, appBlob)
 		cond := []FWPM_FILTER_CONDITION0{
@@ -883,18 +910,18 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 	}
 
 	// 1. Block transport binaries on pool1 TUN to guarantee zero kernel routing loops.
-	if err := addAppOnTun("sw-blk-xray", pol.XrayExePath, "SNC Anti-Loop Block Transport on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun); err != nil {
+	if err := addAppOnTun("sw-blk-xray", pol.XrayExePath, "SNC Anti-Loop Block Transport on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun, true); err != nil {
 		return err
 	}
 	if strings.TrimSpace(pol.SingBoxExePath) != "" {
-		if err := addAppOnTun("sw-blk-sb", pol.SingBoxExePath, "SNC Anti-Loop Block SingBox on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun); err != nil {
+		if err := addAppOnTun("sw-blk-sb", pol.SingBoxExePath, "SNC Anti-Loop Block SingBox on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun, true); err != nil {
 			return err
 		}
 	}
 
 	// 2. Block explicit DIRECT and DPI-Direct apps from touching pool1 TUN.
 	for _, appPath := range pol.EffectiveDirectApps() {
-		if err := addAppOnTun("sw-blk-dir", appPath, "SNC Block Direct App on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun); err != nil {
+		if err := addAppOnTun("sw-blk-dir", appPath, "SNC Block Direct App on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun, false); err != nil {
 			return err
 		}
 	}
@@ -902,7 +929,7 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 	// 3. Block extra VPN pool (pool2..pool4) apps & services from touching pool1 TUN.
 	for _, ep := range pol.ExtraPools {
 		for _, appPath := range ep.Apps {
-			if err := addAppOnTun("sw-blk-ext-"+strings.ToLower(ep.ID), appPath, "SNC Block Extra Pool App on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun); err != nil {
+			if err := addAppOnTun("sw-blk-ext-"+strings.ToLower(ep.ID), appPath, "SNC Block Extra Pool App on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun, false); err != nil {
 				return err
 			}
 		}
@@ -915,7 +942,7 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 
 	// 4. Permit any explicitly listed Pool1Apps / Pool1Services on pool1 TUN at weight 12 (> weight 2 static block).
 	for _, appPath := range pol.Pool1Apps {
-		if err := addAppOnTun("p-tun-perm|pool1", appPath, "SNC Pool1 Permit on Own TUN", FWP_ACTION_PERMIT, weightPool1Tun); err != nil {
+		if err := addAppOnTun("p-tun-perm|pool1", appPath, "SNC Pool1 Permit on Own TUN", FWP_ACTION_PERMIT, weightPool1Tun, false); err != nil {
 			return err
 		}
 	}
@@ -964,9 +991,12 @@ func (m *Manager) AddDynamicAppToPool(pol *core.PoolPolicy, targetPoolID, appPat
 		if eng == 0 || luid == 0 {
 			return false, nil
 		}
-		appBlob, err := fwpmGetAppIdFromFileName(trimmed)
+		appBlob, ok, err := fwpmGetOptionalAppId(trimmed)
 		if err != nil {
-			return false, fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
+			return false, err
+		}
+		if !ok {
+			return false, nil
 		}
 		defer fwpmFreeMemoryPtr(unsafe.Pointer(&appBlob))
 
@@ -1592,9 +1622,12 @@ func applyGlobalStrictKillSwitch(engine uintptr, pol *core.PoolPolicy, keepAlive
 		if trimmed == "" {
 			return nil
 		}
-		appBlob, err := fwpmGetAppIdFromFileName(trimmed)
+		appBlob, ok, err := fwpmGetOptionalAppId(trimmed)
 		if err != nil {
-			return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", trimmed, err)
+			return err
+		}
+		if !ok {
+			return nil
 		}
 		blobsToFree = append(blobsToFree, appBlob)
 		cond := []FWPM_FILTER_CONDITION0{
@@ -1633,13 +1666,28 @@ func applyGlobalStrictKillSwitch(engine uintptr, pol *core.PoolPolicy, keepAlive
 	return nil
 }
 
+func fwpmGetOptionalAppId(appPath string) (*FWP_BYTE_BLOB, bool, error) {
+	blob, err := fwpmGetAppIdFromFileName(appPath)
+	if err != nil {
+		if isAppFileMissingErr(err) {
+			log.Printf("wfp: skipping missing or updated app path %q (%v)", appPath, err)
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", appPath, err)
+	}
+	return blob, true, nil
+}
+
 func addDynamicDirectAppPermitOnConnectV4(eng uintptr, appPath string) error {
 	if eng == 0 || strings.TrimSpace(appPath) == "" {
 		return nil
 	}
-	appBlob, err := fwpmGetAppIdFromFileName(appPath)
+	appBlob, ok, err := fwpmGetOptionalAppId(appPath)
 	if err != nil {
-		return fmt.Errorf("FwpmGetAppIdFromFileName0(%s): %w", appPath, err)
+		return err
+	}
+	if !ok {
+		return nil
 	}
 	defer fwpmFreeMemoryPtr(unsafe.Pointer(&appBlob))
 

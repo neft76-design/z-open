@@ -319,7 +319,7 @@ func writeUninstallRegistry(installDir, uninstallerPath string) error {
 	defer k.Close()
 	clientIcon := filepath.Join(installDir, clientExeName)
 	_ = k.SetStringValue("DisplayName", "Z Open — Изолированный VPN и DPI-Direct")
-	_ = k.SetStringValue("DisplayVersion", "1.0.1")
+	_ = k.SetStringValue("DisplayVersion", "1.0.2")
 	_ = k.SetStringValue("Publisher", "Vivaldi")
 	_ = k.SetStringValue("InstallLocation", installDir)
 	_ = k.SetStringValue("DisplayIcon", clientIcon)

@@ -3,9 +3,15 @@
 package wfp
 
 import (
+	"errors"
+	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWFPStructABI(t *testing.T) {
@@ -131,5 +137,43 @@ func TestWFPLoopbackAndLocalAddressConstants(t *testing.T) {
 	// Ensure IPv6 DNS port-53 block weight strictly dominates local IPv6 permit weight (fe80::/10).
 	if weightXrayPermit <= weightGlobalSafePermit {
 		t.Fatalf("expected weightXrayPermit (%d) > weightGlobalSafePermit (%d) for IPv6 DNS block", weightXrayPermit, weightGlobalSafePermit)
+	}
+}
+
+func TestIsAppFileMissingErr(t *testing.T) {
+	missingCases := []error{
+		&wfpCallError{Name: "FwpmGetAppIdFromFileName0", Code: uint32(windows.ERROR_FILE_NOT_FOUND)},
+		fmt.Errorf("wrap: %w", &wfpCallError{Name: "FwpmGetAppIdFromFileName0", Code: uint32(windows.ERROR_PATH_NOT_FOUND)}),
+		&wfpCallError{Name: "FwpmGetAppIdFromFileName0", Code: uint32(windows.ERROR_INVALID_DRIVE)},
+		&wfpCallError{Name: "FwpmGetAppIdFromFileName0", Code: uint32(windows.ERROR_NOT_READY)},
+		os.ErrNotExist,
+	}
+	for _, err := range missingCases {
+		if !isAppFileMissingErr(err) {
+			t.Errorf("isAppFileMissingErr(%v) = false, want true", err)
+		}
+	}
+
+	nonMissing := []error{
+		nil,
+		&wfpCallError{Name: "FwpmGetAppIdFromFileName0", Code: uint32(windows.ERROR_ACCESS_DENIED)},
+		&wfpCallError{Name: "FwpmFilterDeleteById0", Code: uint32(FWP_E_FILTER_NOT_FOUND)},
+		errors.New("unrelated error"),
+	}
+	for _, err := range nonMissing {
+		if isAppFileMissingErr(err) {
+			t.Errorf("isAppFileMissingErr(%v) = true, want false", err)
+		}
+	}
+}
+
+func TestFwpmGetOptionalAppIdSkipsMissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nonexistent", "service_update.exe")
+	blob, ok, err := fwpmGetOptionalAppId(missing)
+	if err != nil {
+		t.Fatalf("fwpmGetOptionalAppId(%q) unexpected error: %v", missing, err)
+	}
+	if ok || blob != nil {
+		t.Fatalf("expected missing executable to be skipped cleanly, got ok=%v blob=%v", ok, blob)
 	}
 }

@@ -380,7 +380,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		poolIDForLog := pool.ID
 		runner.SetLogCallback(func(line string) {
 			trimmed := redactServiceLine(line, allVpnIPs)
-			if strings.TrimSpace(trimmed) == "" {
+			if !shouldLogEngineLine(trimmed) {
 				return
 			}
 			log.Printf("engine[%s]: %s", poolIDForLog, trimmed)
@@ -570,17 +570,24 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 		}
 
 		curUplink := uplinkTr.Get()
-		if pol.SystemWideDefault && w.slot == 0 && curUplink == nil {
-			if waited, _ := detectPhysicalUplinkWithRetry(ctx, false); waited != nil {
-				uplinkTr.Set(waited)
-				pub.SetPhysicalUplink(uint32(waited.Index))
-				if zapretMgr != nil {
-					zapretMgr.UpdatePhysicalUplink(waited.Index)
+		if pol.SystemWideDefault && w.slot == 0 {
+			if curUplink != nil {
+				if _, live := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, zapretMgr, allVpnIPs); live != nil {
+					curUplink = live
 				}
-				if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, waited.Name); bErr == nil {
-					w.setCfgJSON(cfgJSON)
+			}
+			if curUplink == nil {
+				if waited, _ := detectPhysicalUplinkWithRetry(ctx, false); waited != nil {
+					uplinkTr.Set(waited)
+					pub.SetPhysicalUplink(uint32(waited.Index))
+					if zapretMgr != nil {
+						zapretMgr.UpdatePhysicalUplink(waited.Index)
+					}
+					if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, waited.Name); bErr == nil {
+						w.setCfgJSON(cfgJSON)
+					}
+					curUplink = waited
 				}
-				curUplink = waited
 			}
 		}
 
@@ -750,6 +757,23 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 		ticker.Stop()
 		cleanup()
 	}
+}
+
+func shouldLogEngineLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	if strings.Contains(low, " accepted tcp:") || strings.Contains(low, " accepted udp:") {
+		for _, kw := range []string{"warn", "error", "fail", "reject", "timeout", "fatal", "closed"} {
+			if strings.Contains(low, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 func findWorkerByID(workers []*poolWorker, poolID string) *poolWorker {

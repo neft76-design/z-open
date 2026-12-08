@@ -188,3 +188,29 @@ func TestServiceErrorClassificationHelpers(t *testing.T) {
 		t.Fatal("unexpected match for unrelated error")
 	}
 }
+
+func TestShouldLogEngineLine(t *testing.T) {
+	if shouldLogEngineLine("") || shouldLogEngineLine("   ") {
+		t.Fatal("expected blank line to be suppressed")
+	}
+	routine := []string{
+		"2026/12/08 08:27:52.302691 from udp:10.240.0.2:52323 accepted udp:10.240.0.2:5355 [tun-in -> proxy]",
+		"2026/12/08 08:27:52.302691 from tcp:10.240.0.2:51059 accepted tcp:1.1.1.1:443 [tun-in -> direct]",
+	}
+	for _, ln := range routine {
+		if shouldLogEngineLine(ln) {
+			t.Errorf("expected routine access log line to be suppressed: %q", ln)
+		}
+	}
+	important := []string{
+		"2026/12/08 08:27:52.305273 [Warning] core: Xray 26.11.9 started",
+		"2026/12/08 08:27:56.599197 Creating adapter",
+		"2026/12/08 08:27:56.531954 Failed to find matching adapter name",
+		"accepted tcp: connection timeout error",
+	}
+	for _, ln := range important {
+		if !shouldLogEngineLine(ln) {
+			t.Errorf("expected important engine log line to be kept: %q", ln)
+		}
+	}
+}

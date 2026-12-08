@@ -1,6 +1,6 @@
 # Z Open
 
-**Версия:** `1.0.1`  
+**Версия:** `1.0.2`  
 **Автор:** Vivaldi  
 **Репозиторий:** https://github.com/neft76-design/z-open  
 **Платформа:** Windows 11 x64
@@ -38,6 +38,17 @@
 
 ---
 
+## Что исправлено в v1.0.2
+
+- **Надёжное восстановление VPN после спящего режима и автообновлений программ:**
+  - Загрузка правил WFP (`ApplyStaticBarriers`, `ActivatePoolTunnelPermits`, `ActivateSystemWidePool1Permits`, `applyGlobalStrictKillSwitch` и динамический вотчер) больше не падает с фатальной ошибкой `FwpmGetAppIdFromFileName0 failed: 0x00000002`, если одно из пользовательских приложений из профиля обновилось или удалило старый `.exe` (например, `service_update.exe` Яндекс Браузера). Устаревшие пути безопасно пропускаются с записью в лог, при этом проверка транспортных движков (`xray.exe` / `snc-singbox.exe`) остаётся строгой.
+  - При переподключении туннеля после выхода из сна Windows выполняется принудительное обновление привязки физического аплинка (`refreshWorkerUplinkBinding`), даже если адаптер менялся до потери туннеля.
+- **Чистые диагностические логи и понятная диагностика старта службы:**
+  - Из `snc-service.log` отфильтрованы массовые рутинные строки трафика `accepted tcp:`/`accepted udp:` с сохранением всех предупреждений, ошибок и событий Wintun/Xray.
+  - При сбое запуска службы клиент сразу извлекает причину `controller stopped with error:` из журнала службы и показывает её в уведомлении UI.
+
+---
+
 ## Что исправлено в v1.0.1
 
 - **Устранены периодические обрывы всей сети (VPN и DIRECT) и отвязаны системные DNS-сбои:**
@@ -57,8 +68,8 @@
 
 | Модуль | Компонент | Версия | Автор / Проект |
 | :--- | :--- | :--- | :--- |
-| Z Open Desktop UI | `SNC-Client.exe` (Wails v2 + React 18) | `v1.0.1` | Vivaldi |
-| Z Open Core Service & WFP Shield | `snc-service.exe`, `snc-env-guard*.dll` | `v1.0.1` | Vivaldi |
+| Z Open Desktop UI | `SNC-Client.exe` (Wails v2 + React 18) | `v1.0.2` | Vivaldi |
+| Z Open Core Service & WFP Shield | `snc-service.exe`, `snc-env-guard*.dll` | `v1.0.2` | Vivaldi |
 | Xray-core | `xray.exe` | `v26.11.9` | XTLS Project |
 | sing-box (extended) | `snc-singbox.exe` | `v1.13.11-extended-2.0.2` | SagerNet / shtorm-7 |
 | Wintun L3 Driver | `wintun.dll` | `v0.14.1` | WireGuard LLC |

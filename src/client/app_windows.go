@@ -2095,8 +2095,14 @@ func (a *NexusApp) ApplyAndStart() (DashboardState, error) {
 		return a.GetDashboardState(), fmt.Errorf("install службы: %s", msg)
 	}
 	if err := startWinServiceWait(sncServiceName, 15*time.Second); err != nil {
-		a.lastErr = err.Error()
-		return a.GetDashboardState(), err
+		msg := err.Error()
+		if detail := readLastServiceStopError(filepath.Join(a.dataDir, "snc-service.log")); detail != "" {
+			cleanDetail := sanitizeLogMessage(detail, a.sensIPs)
+			msg = fmt.Sprintf("%s: %s", msg, cleanDetail)
+		}
+		a.lastErr = msg
+		a.addLog("Ошибка запуска службы: " + msg)
+		return a.GetDashboardState(), errors.New(msg)
 	}
 
 	a.vault.mu.Lock()
@@ -2767,6 +2773,25 @@ func queryWinService(name string) (exists bool, running bool) {
 	return true, st.CurrentState == windows.SERVICE_RUNNING
 }
 
+func readLastServiceStopError(logPath string) string {
+	raw, err := os.ReadFile(logPath)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	if len(raw) > 32*1024 {
+		raw = raw[len(raw)-32*1024:]
+	}
+	const marker = "controller stopped with error:"
+	lines := strings.Split(string(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if idx := strings.Index(ln, marker); idx >= 0 {
+			return strings.TrimSpace(ln[idx+len(marker):])
+		}
+	}
+	return ""
+}
+
 func startWinServiceWait(name string, timeout time.Duration) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -2781,10 +2806,19 @@ func startWinServiceWait(name string, timeout time.Duration) error {
 	if err := s.Start(); err != nil {
 		return err
 	}
-	dl := time.Now().Add(timeout)
+	startedAt := time.Now()
+	dl := startedAt.Add(timeout)
 	for time.Now().Before(dl) {
-		if st, qErr := s.Query(); qErr == nil && st.State == svc.Running {
-			return nil
+		if st, qErr := s.Query(); qErr == nil {
+			if st.State == svc.Running {
+				return nil
+			}
+			if st.State == svc.Stopped && time.Since(startedAt) >= 600*time.Millisecond {
+				if st.Win32ExitCode != 0 {
+					return fmt.Errorf("служба %s завершилась при запуске (code=%d)", name, st.Win32ExitCode)
+				}
+				return fmt.Errorf("служба %s остановилась сразу после запуска", name)
+			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}

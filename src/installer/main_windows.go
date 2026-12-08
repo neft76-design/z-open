@@ -253,7 +253,7 @@ func (u *installerUI) run() int {
 	hCursor, _, _ := procLoadCursorW.Call(0, 32512)
 
 	clsName, _ := windows.UTF16PtrFromString("ZOpenSetupWnd")
-	title := "Установка Z Open v1.0.1 — Изолированный VPN и DPI-Direct"
+	title := "Установка Z Open v1.0.2 — Изолированный VPN и DPI-Direct"
 	if u.uninstallMode {
 		title = "Удаление Z Open"
 	}
@@ -456,7 +456,7 @@ func (u *installerUI) startAction() {
 			DesktopShortcut: withDesktop,
 			LaunchAfter:     launchAfter,
 		}, report)
-		u.finishAction("Установка Z Open v1.0.1 завершена.\nСлужбы деактивированы до настройки первого пула в мастере запуска.", err)
+		u.finishAction("Установка Z Open v1.0.2 завершена.\nСлужбы деактивированы до настройки первого пула в мастере запуска.", err)
 	}()
 }
 

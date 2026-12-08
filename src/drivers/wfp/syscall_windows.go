@@ -3,7 +3,9 @@
 package wfp
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -33,11 +35,40 @@ var (
 	procFwpmFreeMemory0              = fwpuclnt.NewProc("FwpmFreeMemory0")
 )
 
+type wfpCallError struct {
+	Name string
+	Code uint32
+}
+
+func (e *wfpCallError) Error() string {
+	return fmt.Sprintf("%s failed: 0x%08x", e.Name, e.Code)
+}
+
+func isAppFileMissingErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if os.IsNotExist(err) {
+		return true
+	}
+	var ce *wfpCallError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case uint32(windows.ERROR_FILE_NOT_FOUND),
+			uint32(windows.ERROR_PATH_NOT_FOUND),
+			uint32(windows.ERROR_INVALID_DRIVE),
+			uint32(windows.ERROR_NOT_READY):
+			return true
+		}
+	}
+	return false
+}
+
 func wfpErr(name string, r1 uintptr) error {
 	if r1 == 0 {
 		return nil
 	}
-	return fmt.Errorf("%s failed: 0x%08x", name, uint32(r1))
+	return &wfpCallError{Name: name, Code: uint32(r1)}
 }
 
 func fwpmEngineOpen(session *FWPM_SESSION0) (uintptr, error) {

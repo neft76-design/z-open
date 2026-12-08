@@ -372,7 +372,7 @@ export default function App() {
                 Z OPEN
               </span>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 border border-slate-700 text-slate-300">
-                v{state?.app_version || '1.0.1'}
+                v{state?.app_version || '1.0.2'}
               </span>
               <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${
                 state?.service_running

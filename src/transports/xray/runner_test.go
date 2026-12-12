@@ -25,6 +25,7 @@ func TestSelectBestPhysicalUplink(t *testing.T) {
 		{Name: "Loopback Pseudo-Interface 1", Index: 1, Up: true, Loopback: true, HasIPv4: true},
 		{Name: "SNC-Pool1-TUN", Index: 40, Up: true, Loopback: false, HasIPv4: true},
 		{Name: "Wintun Userspace Tunnel", Index: 41, Up: true, Loopback: false, HasIPv4: true},
+		{Name: "No-IPv4-Adapter", Index: 9, Up: true, Loopback: false, HasIPv4: false},
 		{Name: "Wi-Fi", Index: 12, Up: true, Loopback: false, HasIPv4: true},
 		{Name: "Ethernet", Index: 7, Up: true, Loopback: false, HasIPv4: true},
 		{Name: "Ethernet 2", Index: 8, Up: false, Loopback: false, HasIPv4: true},
@@ -32,6 +33,7 @@ func TestSelectBestPhysicalUplink(t *testing.T) {
 	routes := []ipv4RouteEntry{
 		{Dest: 0, Mask: 0, NextHop: ipv4ToLE("10.240.0.1"), IfIndex: 40, Metric: 1},
 		{Dest: 0, Mask: 0, NextHop: ipv4ToLE("10.0.0.1"), IfIndex: 41, Metric: 1},
+		{Dest: 0, Mask: 0, NextHop: ipv4ToLE("192.168.9.1"), IfIndex: 9, Metric: 1},
 		{Dest: 0, Mask: 0, NextHop: ipv4ToLE("192.168.1.1"), IfIndex: 12, Metric: 35},
 		{Dest: 0, Mask: 0, NextHop: ipv4ToLE("192.168.0.1"), IfIndex: 7, Metric: 15},
 		{Dest: 0, Mask: 0, NextHop: ipv4ToLE("192.168.2.1"), IfIndex: 8, Metric: 5},

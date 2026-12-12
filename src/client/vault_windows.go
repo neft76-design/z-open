@@ -72,20 +72,18 @@ type PoolSpecState struct {
 
 // VaultData is persisted at C:\ProgramData\SNC-Client\vault.json without plaintext secrets.
 type VaultData struct {
-	UIMode                     string                    `json:"ui_mode,omitempty"`      // "auto" | "expert"
-	VPNEnabled                 *bool                     `json:"vpn_enabled,omitempty"`  // nil => true
+	UIMode                     string                    `json:"ui_mode,omitempty"` // "auto" | "expert"
 	SystemWideStrictKillSwitch bool                      `json:"system_wide_strict_kill_switch,omitempty"`
 	Servers                    []ServerProfile           `json:"servers"`
-	Subscriptions         []SubscriptionItem        `json:"subscriptions"`
-	Pools                 []PoolSpecState           `json:"pools"`
-	DirectApps            []string                  `json:"direct_apps"`
-	DomainRouting         *core.DomainRoutingConfig `json:"domain_routing,omitempty"`
-	Zapret                *core.ZapretPolicyConfig  `json:"zapret,omitempty"`
-	SystemWideDefault     *bool                     `json:"system_wide_default,omitempty"`
-	WhitelistAppsEnabled  *bool                     `json:"whitelist_apps_enabled,omitempty"`
-	WhitelistAppsExcluded []string                  `json:"whitelist_apps_excluded,omitempty"`
-	WhitelistAppsCustom   []string                  `json:"whitelist_apps_custom,omitempty"`
-	PendingApply          bool                      `json:"pending_apply"`
+	Subscriptions              []SubscriptionItem        `json:"subscriptions"`
+	Pools                      []PoolSpecState           `json:"pools"`
+	DirectApps                 []string                  `json:"direct_apps"`
+	DomainRouting              *core.DomainRoutingConfig `json:"domain_routing,omitempty"`
+	SystemWideDefault          *bool                     `json:"system_wide_default,omitempty"`
+	WhitelistAppsEnabled       *bool                     `json:"whitelist_apps_enabled,omitempty"`
+	WhitelistAppsExcluded      []string                  `json:"whitelist_apps_excluded,omitempty"`
+	WhitelistAppsCustom        []string                  `json:"whitelist_apps_custom,omitempty"`
+	PendingApply               bool                      `json:"pending_apply"`
 }
 
 // EffectiveUIMode returns "expert" when explicitly selected, otherwise "auto".
@@ -96,40 +94,12 @@ func (d VaultData) EffectiveUIMode() string {
 	return "auto"
 }
 
-// IsVPNEnabled reports whether VPN pools are enabled (default: true).
-func (d VaultData) IsVPNEnabled() bool {
-	if d.VPNEnabled == nil {
-		return true
-	}
-	return *d.VPNEnabled
-}
-
 // IsSystemWide reports whether all Windows traffic defaults into pool1 on startup (default: true).
 func (d VaultData) IsSystemWide() bool {
 	if d.SystemWideDefault == nil {
 		return true
 	}
 	return *d.SystemWideDefault
-}
-
-// EnsureZapretConfig returns a non-nil DPI-Direct Zapret config with safe defaults (no built-in domain presets).
-func (d *VaultData) EnsureZapretConfig() *core.ZapretPolicyConfig {
-	if d.Zapret == nil {
-		d.Zapret = &core.ZapretPolicyConfig{
-			Enabled:         false,
-			CheckFreeze16KB: true,
-			AutoApplyBest:   false,
-			Apps:            []string{},
-			ProbeTestURLs:   []string{},
-		}
-	}
-	if d.Zapret.Apps == nil {
-		d.Zapret.Apps = []string{}
-	}
-	if d.Zapret.ProbeTestURLs == nil {
-		d.Zapret.ProbeTestURLs = []string{}
-	}
-	return d.Zapret
 }
 
 // IsWhitelistAppsEnabled reports whether the built-in Russian desktop apps preset is active (default: true).
@@ -255,10 +225,12 @@ func (v *VaultStore) loadOrInitLocked() error {
 		return v.saveLocked()
 	}
 	prevGroupsLen := len(d.DomainRouting.Groups)
+	beforeJSON, _ := json.Marshal(d.DomainRouting)
 	d.DomainRouting.EnsureBuiltInGroups()
 	d.DomainRouting.NormalizeDefaults()
+	afterJSON, _ := json.Marshal(d.DomainRouting)
 	v.data = d
-	if len(d.DomainRouting.Groups) != prevGroupsLen {
+	if len(d.DomainRouting.Groups) != prevGroupsLen || string(beforeJSON) != string(afterJSON) {
 		return v.saveLocked()
 	}
 	return nil

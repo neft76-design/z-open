@@ -36,6 +36,7 @@ type ProcessWatcher struct {
 
 	attached map[uint32]bool
 	failures map[uint32]int
+	rescanCh chan struct{}
 }
 
 type watchTarget struct {
@@ -81,6 +82,19 @@ func NewProcessWatcher(pol *core.PoolPolicy, dllPath string, pub *SharedStatePub
 		svcToSlot:    svcSlot,
 		attached:     make(map[uint32]bool),
 		failures:     make(map[uint32]int),
+		rescanCh:     make(chan struct{}, 2),
+	}
+}
+
+// TriggerRescan wakes ProcessWatcher immediately (e.g. after Windows sleep/resume)
+// to re-scan running processes and refresh shared-memory configs.
+func (w *ProcessWatcher) TriggerRescan() {
+	if w == nil || w.rescanCh == nil {
+		return
+	}
+	select {
+	case w.rescanCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -108,6 +122,8 @@ func (w *ProcessWatcher) Run(ctx context.Context) {
 			return
 		case pid := <-pidCh:
 			w.handleNewPID(pid)
+		case <-w.rescanCh:
+			w.scanOnce()
 		case <-ticker.C:
 			w.scanOnce()
 		}
@@ -147,15 +163,6 @@ func (w *ProcessWatcher) classifyImagePath(imgPath string) (watchTarget, bool, c
 		}
 	}
 
-	// 3. Dynamic DPI-Direct preset apps (Discord, YouTube desktop clients) when Zapret is active.
-	if w.pol.HasZapretActive() && w.pol.Zapret.AppPreset != nil && w.pol.Zapret.AppPreset.Enabled {
-		id := w.peCache.Lookup(imgPath)
-		m := w.pol.Zapret.AppPreset.Match(imgPath, id.CompanyName, id.ProductName, id.SignerCN)
-		if m.Matched {
-			m.Target = "direct"
-			return watchTarget{mode: shmModePool2, slot: 0}, true, m
-		}
-	}
 	return watchTarget{}, false, core.DynamicAppMatchResult{}
 }
 
@@ -251,9 +258,8 @@ func (w *ProcessWatcher) scanOnce() {
 		}
 	}
 
-	// 2. Scan running processes matching explicit pools, Direct Pool2Apps, DynamicAppPreset, or Zapret AppPreset.
-	hasDyn := (w.pol.DynamicAppPreset != nil && w.pol.DynamicAppPreset.Enabled) ||
-		(w.pol.HasZapretActive() && w.pol.Zapret.AppPreset != nil && w.pol.Zapret.AppPreset.Enabled)
+	// 2. Scan running processes matching explicit pools, Direct Pool2Apps, or DynamicAppPreset.
+	hasDyn := w.pol.DynamicAppPreset != nil && w.pol.DynamicAppPreset.Enabled
 	if len(w.appToSlot) > 0 || len(w.pool2Apps) > 0 || hasDyn {
 		snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 		if err == nil {
@@ -294,7 +300,13 @@ func (w *ProcessWatcher) scanOnce() {
 				log.Printf("watcher: dynamic WFP update for %s failed: %v", filepath.Base(imgPaths[pid]), err)
 			}
 		}
-		if w.attached[pid] || w.failures[pid] >= 3 {
+		if w.attached[pid] {
+			if tgt.mode == shmModePool2 && w.pub != nil {
+				_ = w.pub.PublishPidPoolConfig(pid, tgt.mode, tgt.slot)
+			}
+			continue
+		}
+		if w.failures[pid] >= 3 {
 			continue
 		}
 		w.attachTarget(pid, tgt, imgPaths[pid], dm)

@@ -165,11 +165,76 @@ func TestDomainRoutingCollisionPreventionAndOverrides(t *testing.T) {
 
 	// Purging deleted pool2 removes rules pointing to pool2 cleanly.
 	dr.PurgePool("pool2")
-	if m := dr.Resolve("www.youtube.com"); m.Target != TargetDPIDirect {
-		t.Fatalf("after PurgePool(pool2), www.youtube.com = %+v, want %s", m, TargetDPIDirect)
+	if m := dr.Resolve("www.youtube.com"); m.Target != "pool1" {
+		t.Fatalf("after PurgePool(pool2), www.youtube.com = %+v, want pool1", m)
 	}
 	if m := dr.Resolve("netflix.com"); m.Target != "pool1" {
 		t.Fatalf("after PurgePool(pool2), netflix.com = %+v, want pool1", m)
+	}
+}
+
+func TestDomainRoutingMigratesLegacyDPIDirect(t *testing.T) {
+	dr := &DomainRoutingConfig{
+		Enabled:       true,
+		DefaultTarget: "dpi-direct",
+		ZoneRules: []DomainRule{
+			{Pattern: "ru", Display: ".ru", Target: "direct"},
+			{Pattern: "com", Display: ".com", Target: "dpi-direct"},
+		},
+		SiteRules: []DomainRule{
+			{Pattern: "example.org", Display: "example.org", Target: "dpi-direct"},
+		},
+		Groups: []DomainGroup{
+			DefaultRussianWhitelistGroup(),
+			{
+				ID:      "dpi-youtube",
+				Name:    "YouTube",
+				BuiltIn: true,
+				Enabled: true,
+				Target:  "dpi-direct",
+				Domains: []string{"youtube.com", "googlevideo.com"},
+			},
+			{
+				ID:      "dpi-discord",
+				Name:    "Discord",
+				BuiltIn: true,
+				Enabled: true,
+				Target:  "dpi-direct",
+				Domains: []string{"discord.com", "discord.media"},
+			},
+			{
+				ID:      "custom-grp",
+				Name:    "Custom",
+				BuiltIn: false,
+				Enabled: true,
+				Target:  "dpi-direct",
+				Domains: []string{"custom.example.net"},
+			},
+		},
+	}
+	dr.EnsureBuiltInGroups()
+	dr.NormalizeDefaults()
+	if err := dr.Validate([]string{"pool1"}); err != nil {
+		t.Fatalf("migrated DomainRoutingConfig failed Validate: %v", err)
+	}
+	if dr.DefaultTarget != "pool1" {
+		t.Fatalf("expected DefaultTarget migrated to pool1, got %q", dr.DefaultTarget)
+	}
+	for _, g := range dr.Groups {
+		if g.ID == "dpi-youtube" || g.ID == "dpi-discord" {
+			t.Fatalf("legacy built-in DPI group %q was not removed", g.ID)
+		}
+		if g.ID == "custom-grp" && g.Target != "pool1" {
+			t.Fatalf("custom group target not migrated to pool1: %+v", g)
+		}
+	}
+	for _, host := range []string{"youtube.com", "discord.com", "example.org", "custom.example.net"} {
+		if m := dr.Resolve(host); m.Target != "pool1" {
+			t.Fatalf("Resolve(%q) after migration = %+v, want pool1", host, m)
+		}
+	}
+	if m := dr.Resolve("gosuslugi.ru"); m.Target != "direct" {
+		t.Fatalf("Resolve(gosuslugi.ru) = %+v, want direct", m)
 	}
 }
 
@@ -293,6 +358,9 @@ func TestWhitelistTargetAndSystemWideConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildXrayConfigWithOptions failed: %v", err)
 	}
+	if strings.Contains(string(xRaw), `"relay-in"`) {
+		t.Fatalf("single-pool xray config must not open loopback relay-in port:\n%s", string(xRaw))
+	}
 	if strings.Count(string(xRaw), `"interface": "Ethernet"`) < 2 {
 		t.Fatalf("expected sockopt.interface=Ethernet on both proxy and direct outbounds:\n%s", string(xRaw))
 	}
@@ -311,6 +379,9 @@ func TestWhitelistTargetAndSystemWideConfigs(t *testing.T) {
 		t.Fatalf("BuildSingBoxConfigWithOptions failed: %v", err)
 	}
 	sStr := string(sRaw)
+	if strings.Contains(sStr, `"relay-in"`) {
+		t.Fatalf("single-pool sing-box config must not open loopback relay-in port:\n%s", sStr)
+	}
 	if !strings.Contains(sStr, `"default_interface": "Ethernet"`) || !strings.Contains(sStr, `"process_path"`) {
 		t.Fatalf("expected default_interface and process_path direct rule in sing-box config:\n%s", sStr)
 	}

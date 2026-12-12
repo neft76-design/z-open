@@ -9,23 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vital/snc/core"
 	"golang.org/x/sys/windows"
 )
-
-func installMockZapretFiles(t *testing.T, zapretDir string) {
-	t.Helper()
-	binDir := filepath.Join(zapretDir, "bin")
-	if err := os.MkdirAll(binDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(binDir, "winws.exe"), []byte("MZ-stub"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(binDir, "WinDivert64.sys"), []byte("MZ-stub"), 0644); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestUIModePreservesAllExpertSettings(t *testing.T) {
 	dataDir := t.TempDir()
@@ -35,26 +20,14 @@ func TestUIModePreservesAllExpertSettings(t *testing.T) {
 	}
 	app.wlDetectedInit = true
 	app.wlDetected = map[string]string{}
-	app.zapretAppsInit = true
-	app.zapretDetectedApps = map[string]string{}
 
 	if got := app.vault.Snapshot().EffectiveUIMode(); got != "auto" {
 		t.Fatalf("expected default UIMode 'auto', got %q", got)
 	}
 
-	// Switch to Expert and configure custom Zapret args, probe URLs, domain rule, and system-wide flag.
+	// Switch to Expert and configure domain rules, custom whitelist target, and system-wide flag.
 	if st, err := app.SetUIMode("expert"); err != nil || st.UIMode != "expert" {
 		t.Fatalf("SetUIMode(expert) failed: st=%+v err=%v", st, err)
-	}
-	installMockZapretFiles(t, app.zapretDir())
-	if _, err := app.SetZapretEnabled(true); err != nil {
-		t.Fatalf("SetZapretEnabled: %v", err)
-	}
-	if _, err := app.SetZapretStrategy("", "--wf-tcp=443 --dpi-desync=fake"); err != nil {
-		t.Fatalf("SetZapretStrategy custom: %v", err)
-	}
-	if _, err := app.SetZapretOptions(false, true, []string{"custom.example.org"}); err != nil {
-		t.Fatalf("SetZapretOptions: %v", err)
 	}
 	if _, err := app.UpsertSiteRule("custom-site.com", "direct"); err != nil {
 		t.Fatalf("UpsertSiteRule: %v", err)
@@ -68,12 +41,6 @@ func TestUIModePreservesAllExpertSettings(t *testing.T) {
 		t.Fatalf("SetUIMode(auto) failed: err=%v", err)
 	}
 	snapAuto := app.vault.Snapshot()
-	if snapAuto.Zapret == nil || snapAuto.Zapret.CustomArgs != "--wf-tcp=443 --dpi-desync=fake" {
-		t.Fatalf("custom zapret args lost in auto mode: %+v", snapAuto.Zapret)
-	}
-	if snapAuto.Zapret.CheckFreeze16KB != false || len(snapAuto.Zapret.ProbeTestURLs) != 1 || snapAuto.Zapret.ProbeTestURLs[0] != "custom.example.org" {
-		t.Fatalf("zapret probe options lost in auto mode: %+v", snapAuto.Zapret)
-	}
 	if snapAuto.IsSystemWide() != false {
 		t.Fatalf("system_wide_default lost in auto mode")
 	}
@@ -86,7 +53,7 @@ func TestUIModePreservesAllExpertSettings(t *testing.T) {
 	}
 }
 
-func TestAutoConnectKeyAndStandaloneDPIDirectPolicy(t *testing.T) {
+func TestAutoConnectKeyCreatesPool1(t *testing.T) {
 	dataDir := t.TempDir()
 	app, err := NewNexusApp(dataDir)
 	if err != nil {
@@ -94,24 +61,10 @@ func TestAutoConnectKeyAndStandaloneDPIDirectPolicy(t *testing.T) {
 	}
 	app.wlDetectedInit = true
 	app.wlDetected = map[string]string{}
-	app.zapretAppsInit = true
-	app.zapretDetectedApps = map[string]string{}
 
-	installMockZapretFiles(t, app.zapretDir())
-	if _, err := app.SetZapretEnabled(true); err != nil {
-		t.Fatalf("SetZapretEnabled: %v", err)
-	}
-
-	// 1. With 0 VPN pools and Zapret enabled, buildPolicyAndSecrets produces a valid DPIDirectOnly policy.
-	pol, dpapi, err := app.buildPolicyAndSecrets()
-	if err != nil {
-		t.Fatalf("buildPolicyAndSecrets in standalone DPI-Direct mode failed: %v", err)
-	}
-	if !pol.IsDPIDirectOnly() || dpapi != "" {
-		t.Fatalf("expected DPIDirectOnly=true and empty dpapi, got only=%v dpapi=%q", pol.IsDPIDirectOnly(), dpapi)
-	}
-	if pol.Zapret == nil || !pol.Zapret.Enabled {
-		t.Fatalf("expected pol.Zapret.Enabled=true")
+	// 1. Without pools, buildPolicyAndSecrets refuses activation.
+	if _, _, err := app.buildPolicyAndSecrets(); err == nil {
+		t.Fatalf("expected buildPolicyAndSecrets without pools to fail")
 	}
 
 	// 2. AutoConnectKey imports key and automatically binds pool1 without needing manual pool creation.
@@ -123,31 +76,14 @@ func TestAutoConnectKeyAndStandaloneDPIDirectPolicy(t *testing.T) {
 	if len(st.Pools) != 1 || st.Pools[0].ID != "pool1" || st.Pools[0].ServerID == "" {
 		t.Fatalf("expected auto-created pool1 bound to server, got %+v", st.Pools)
 	}
-	if !st.VPNEnabled {
-		t.Fatalf("expected VPNEnabled=true after AutoConnectKey")
-	}
 
-	// 3. Preserving expert custom args & disabling VPN again enters DPIDirectOnly cleanly without deleting pool1.
-	if _, err := app.SetZapretStrategy("", "--wf-tcp=443 --dpi-desync=multisplit"); err != nil {
-		t.Fatalf("SetZapretStrategy: %v", err)
-	}
-	if _, err := app.SetVPNEnabled(false); err != nil {
-		t.Fatalf("SetVPNEnabled(false): %v", err)
-	}
-	pol2, dpapi2, err := app.buildPolicyAndSecrets()
+	pol, dpapi, err := app.buildPolicyAndSecrets()
 	if err != nil {
-		t.Fatalf("buildPolicyAndSecrets after SetVPNEnabled(false): %v", err)
+		t.Fatalf("buildPolicyAndSecrets after AutoConnectKey failed: %v", err)
 	}
-	if !pol2.IsDPIDirectOnly() || dpapi2 != "" {
-		t.Fatalf("expected DPIDirectOnly after SetVPNEnabled(false), got only=%v dpapi=%q", pol2.IsDPIDirectOnly(), dpapi2)
+	if dpapi == "" || len(pol.VpnServerIPs) == 0 {
+		t.Fatalf("expected dpapi path and server IPs in policy, got dpapi=%q ips=%v", dpapi, pol.VpnServerIPs)
 	}
-	if pol2.Zapret == nil || pol2.Zapret.CustomArgs != "--wf-tcp=443 --dpi-desync=multisplit" {
-		t.Fatalf("expected zapret custom args preserved in standalone policy: %+v", pol2.Zapret)
-	}
-	if len(app.vault.Snapshot().Pools) != 1 {
-		t.Fatalf("expected pool1 preserved in vault while VPN disabled")
-	}
-	_ = core.TargetDPIDirect
 }
 
 func TestStrictPoolAndKillSwitchPersistenceAndPolicy(t *testing.T) {
@@ -158,8 +94,6 @@ func TestStrictPoolAndKillSwitchPersistenceAndPolicy(t *testing.T) {
 	}
 	app.wlDetectedInit = true
 	app.wlDetected = map[string]string{}
-	app.zapretAppsInit = true
-	app.zapretDetectedApps = map[string]string{}
 
 	vlessURI := "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?encryption=none&security=reality&type=tcp&sni=www.microsoft.com&pbk=testPublicKey12345&sid=ab12&flow=xtls-rprx-vision#StrictNode"
 	if _, err := app.AutoConnectKey(vlessURI); err != nil {

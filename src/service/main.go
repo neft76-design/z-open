@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -25,7 +26,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-const appVersion = "snc-service 1.0.2"
+const appVersion = "snc-service 1.0.3"
 
 func main() {
 	mode := flag.String("mode", "", "operation mode: version|validate-config|seal-vless|apply-barrier|verify-barrier|clear-barrier|run-foreground|service|install|uninstall|launch-pool1|launch-pool2|ctl")
@@ -69,18 +70,6 @@ func main() {
 		if err != nil {
 			log.Fatalf("validate-config input error: %v", err)
 		}
-		if pol.IsDPIDirectOnly() {
-			winws := filepath.Join(pol.Zapret.InstallDir, "bin", "winws.exe")
-			divert := filepath.Join(pol.Zapret.InstallDir, "bin", "WinDivert64.sys")
-			if _, err := os.Stat(winws); err != nil {
-				log.Fatalf("dpi-direct-only validation failed (winws.exe missing): %v", err)
-			}
-			if _, err := os.Stat(divert); err != nil {
-				log.Fatalf("dpi-direct-only validation failed (WinDivert64.sys missing): %v", err)
-			}
-			fmt.Printf("OK [dpi-direct-only]: %s\n", pol.Zapret.InstallDir)
-			return
-		}
 		pools := pol.AllVpnPools()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -90,8 +79,9 @@ func main() {
 				uplinkName = up.Name
 			}
 		}
+		relayPorts := allocatePoolRelayPorts(pools)
 		for i, pool := range pools {
-			cfgJSON, runner, err := buildPoolEngineAndConfig(pol, pool, outbounds[i], uplinkName)
+			cfgJSON, runner, err := buildPoolEngineAndConfig(pol, pool, outbounds[i], uplinkName, relayPorts)
 			if err != nil {
 				log.Fatalf("build config (%s) error: %v", pool.ID, err)
 			}
@@ -154,7 +144,7 @@ func main() {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := runController(ctx, pol, outbounds); err != nil {
+		if err := runController(ctx, pol, outbounds, nil); err != nil {
 			log.Fatalf("controller error: %v", err)
 		}
 	case "install":
@@ -165,11 +155,10 @@ func main() {
 		if *policyPath == "" {
 			log.Fatal("--policy is required for install")
 		}
-		pol, err := loadPolicy(*policyPath)
-		if err != nil {
+		if _, err := loadPolicy(*policyPath); err != nil {
 			log.Fatalf("install policy error: %v", err)
 		}
-		if !pol.IsDPIDirectOnly() && *vlessDpapiFile == "" {
+		if *vlessDpapiFile == "" {
 			log.Fatal("--vless-dpapi-file is required for install")
 		}
 		if err := installWindowsService(exePath, *policyPath, *vlessDpapiFile); err != nil {
@@ -280,9 +269,6 @@ func loadMultiPoolInputs(policyPath, vlessFile, vlessDpapiFile string, fromStdin
 	if err != nil {
 		return nil, nil, err
 	}
-	if pol.IsDPIDirectOnly() {
-		return pol, nil, nil
-	}
 	var primaryURI string
 	switch {
 	case fromStdin:
@@ -350,17 +336,57 @@ func rotateLogIfLarge(path string, maxBytes int64) {
 	_ = os.Rename(path, bak)
 }
 
-func buildPoolEngineAndConfig(pol *core.PoolPolicy, pool core.VpnPoolSpec, outbound *core.VPNOutboundConfig, uplinkName string) ([]byte, *xray.Runner, error) {
+// allocatePoolRelayPorts assigns distinct, bindable 127.0.0.1 TCP ports for cross-pool
+// SOCKS5 relaying only when 2+ VPN pools exist. Single-pool setups need no loopback listener,
+// avoiding Windows Hyper-V/WinNAT excludedportrange (WSAEACCES) conflicts completely.
+func allocatePoolRelayPorts(pools []core.VpnPoolSpec) map[string]uint16 {
+	if len(pools) <= 1 {
+		return nil
+	}
+	relayPorts := make(map[string]uint16, len(pools))
+	used := make(map[uint16]bool, len(pools))
+	var held []net.Listener
+	defer func() {
+		for _, ln := range held {
+			_ = ln.Close()
+		}
+	}()
+
+	for i, vp := range pools {
+		id := strings.ToLower(strings.TrimSpace(vp.ID))
+		if id == "" {
+			continue
+		}
+		pref := core.PoolRelayPort(i)
+		if pref > 0 && !used[pref] {
+			if ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", pref)); err == nil {
+				held = append(held, ln)
+				used[pref] = true
+				relayPorts[id] = pref
+				continue
+			}
+		}
+		if ln, err := net.Listen("tcp4", "127.0.0.1:0"); err == nil {
+			held = append(held, ln)
+			if addr, ok := ln.Addr().(*net.TCPAddr); ok && addr.Port > 0 && addr.Port <= 65535 {
+				p := uint16(addr.Port)
+				used[p] = true
+				relayPorts[id] = p
+			}
+		}
+	}
+	return relayPorts
+}
+
+func buildPoolEngineAndConfig(pol *core.PoolPolicy, pool core.VpnPoolSpec, outbound *core.VPNOutboundConfig, uplinkName string, relayPorts map[string]uint16) ([]byte, *xray.Runner, error) {
 	srvIP := strings.TrimSpace(pool.VpnServerIPs[0])
-	relayPorts := make(map[string]uint16)
-	for i, vp := range pol.AllVpnPools() {
-		relayPorts[strings.ToLower(strings.TrimSpace(vp.ID))] = core.PoolRelayPort(i)
+	if relayPorts == nil && len(pol.AllVpnPools()) > 1 {
+		relayPorts = allocatePoolRelayPorts(pol.AllVpnPools())
 	}
 	opts := core.RoutingEngineOptions{
 		UplinkInterface:   uplinkName,
 		SystemWideDefault: pol.SystemWideDefault,
 		DirectApps:        pol.EffectiveDirectApps(),
-		ZapretActive:      pol.HasZapretActive(),
 		StrictVPN:         pool.StrictVPN,
 	}
 	if core.EngineForProtocol(outbound) == "singbox" {

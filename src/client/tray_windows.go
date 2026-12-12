@@ -177,7 +177,7 @@ func (t *TrayManager) baseNID() notifyIconDataW {
 	nid.uFlags = trayNifIcon | trayNifMsg | trayNifTip
 	nid.uCallbackMessage = trayMsgCode
 	nid.hIcon = t.hIcon
-	copy(nid.szTip[:], windows.StringToUTF16("Z Open — Изолированный VPN и DPI-Direct"))
+	copy(nid.szTip[:], windows.StringToUTF16("Z Open — Изолированный ядерный VPN"))
 	return nid
 }
 

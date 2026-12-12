@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestAboutInfoAndLiveDPIModuleVersion(t *testing.T) {
+func TestAboutInfoModules(t *testing.T) {
 	dataDir := t.TempDir()
 	app, err := NewNexusApp(dataDir)
 	if err != nil {
@@ -21,36 +19,20 @@ func TestAboutInfoAndLiveDPIModuleVersion(t *testing.T) {
 	app.wlDetectedInit = true
 	app.wlDetected = map[string]string{}
 
-	// Without Zapret installed yet.
 	about1 := app.GetAboutInfo()
-	if about1.AppName != "Z Open" || about1.Author != "Vivaldi" || about1.Version != "1.0.2" {
+	if about1.AppName != "Z Open" || about1.Author != "Vivaldi" || about1.Version != "1.0.3" {
 		t.Fatalf("unexpected about metadata: %+v", about1)
 	}
 	if about1.RepoURL != "https://github.com/neft76-design/z-open" {
 		t.Fatalf("unexpected repo URL: %q", about1.RepoURL)
 	}
-	if len(about1.Modules) != 7 {
-		t.Fatalf("expected 7 modules in build, got %d", len(about1.Modules))
+	if len(about1.Modules) != 6 {
+		t.Fatalf("expected 6 bundled modules in build, got %d", len(about1.Modules))
 	}
-	dpiMod := about1.Modules[len(about1.Modules)-1]
-	if dpiMod.Status != "not_installed" || !strings.Contains(dpiMod.Author, "Flowseal") || !strings.Contains(dpiMod.Author, "bol-van") || !strings.Contains(dpiMod.Author, "basil00") {
-		t.Fatalf("unexpected DPI-Direct module info before install: %+v", dpiMod)
-	}
-
-	// Simulate installed Flowseal/zapret component with version.json.
-	zBin := filepath.Join(dataDir, "zapret", "bin")
-	if err := os.MkdirAll(zBin, 0755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(zBin, "winws.exe"), []byte("MZ"), 0644)
-	_ = os.WriteFile(filepath.Join(zBin, "WinDivert64.sys"), []byte("MZ"), 0644)
-	metaRaw, _ := json.Marshal(ZapretComponentMeta{Version: "1.10.4", StrategiesCount: 22})
-	_ = os.WriteFile(filepath.Join(dataDir, "zapret", zapretVersionFileName), metaRaw, 0644)
-
-	about2 := app.GetAboutInfo()
-	dpiMod2 := about2.Modules[len(about2.Modules)-1]
-	if dpiMod2.Status != "installed" || dpiMod2.Version != "v1.10.4" {
-		t.Fatalf("expected live DPI-Direct version v1.10.4 installed, got %+v", dpiMod2)
+	for _, m := range about1.Modules {
+		if strings.Contains(m.Name, "DPI-Direct") || strings.Contains(m.Name, "Zapret") || strings.Contains(m.Author, "Flowseal") {
+			t.Fatalf("unexpected DPI-Direct module left in AboutInfo: %+v", m)
+		}
 	}
 }
 
@@ -103,14 +85,14 @@ func TestAppUpdateCheckAndChecksumVerification(t *testing.T) {
 		t.Fatalf("expected UpdateAvailable=true for v1.1.0, got %+v", upd)
 	}
 
-	// 2. Current version v1.0.2 -> UpdateAvailable=false.
-	tag = "v1.0.2"
+	// 2. Current version v1.0.3 -> UpdateAvailable=false.
+	tag = "v1.0.3"
 	upd2, err := app.CheckAppUpdate()
 	if err != nil {
-		t.Fatalf("CheckAppUpdate(v1.0.2) failed: %v", err)
+		t.Fatalf("CheckAppUpdate(v1.0.3) failed: %v", err)
 	}
 	if upd2.UpdateAvailable {
-		t.Fatalf("expected UpdateAvailable=false for v1.0.2, got %+v", upd2)
+		t.Fatalf("expected UpdateAvailable=false for v1.0.3, got %+v", upd2)
 	}
 
 	// 3. Private or unpublished repo (HTTP 404) -> PrivateOrMissing=true, err == nil.

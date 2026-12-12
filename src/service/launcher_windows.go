@@ -32,13 +32,14 @@ const (
 )
 
 var (
-	kernel32                 = windows.NewLazySystemDLL("kernel32.dll")
-	procVirtualAllocEx       = kernel32.NewProc("VirtualAllocEx")
-	procVirtualFreeEx        = kernel32.NewProc("VirtualFreeEx")
-	procWriteProcessMemory   = kernel32.NewProc("WriteProcessMemory")
-	procCreateRemoteThread   = kernel32.NewProc("CreateRemoteThread")
-	procGetExitCodeThread    = kernel32.NewProc("GetExitCodeThread")
-	procLoadLibraryW         = kernel32.NewProc("LoadLibraryW")
+	kernel32               = windows.NewLazySystemDLL("kernel32.dll")
+	procVirtualAllocEx     = kernel32.NewProc("VirtualAllocEx")
+	procVirtualFreeEx      = kernel32.NewProc("VirtualFreeEx")
+	procWriteProcessMemory = kernel32.NewProc("WriteProcessMemory")
+	procReadProcessMemory  = kernel32.NewProc("ReadProcessMemory")
+	procCreateRemoteThread = kernel32.NewProc("CreateRemoteThread")
+	procGetExitCodeThread  = kernel32.NewProc("GetExitCodeThread")
+	procLoadLibraryW       = kernel32.NewProc("LoadLibraryW")
 )
 
 type jobObjectBasicLimitInformation struct {
@@ -210,48 +211,85 @@ func IsShieldLoaded(pid uint32) bool {
 	return loaded
 }
 
-// readPESizeOfImage reads SizeOfImage from a PE/PE32+ file header on disk.
-func readPESizeOfImage(path string) (uint32, bool) {
-	if strings.TrimSpace(path) == "" {
-		return 0, false
+// parsePEHeaderStampAndSize parses COFF TimeDateStamp and SizeOfImage from a PE/PE32+ header buffer.
+func parsePEHeaderStampAndSize(buf []byte) (timeDateStamp uint32, sizeOfImage uint32, ok bool) {
+	if len(buf) < 64 || buf[0] != 'M' || buf[1] != 'Z' {
+		return 0, 0, false
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, false
+	peOff := int(binary.LittleEndian.Uint32(buf[0x3C:0x40]))
+	if peOff <= 0 || peOff > len(buf)-(24+60) {
+		return 0, 0, false
 	}
-	defer f.Close()
-
-	var dos [64]byte
-	if _, err := f.ReadAt(dos[:], 0); err != nil {
-		return 0, false
-	}
-	if dos[0] != 'M' || dos[1] != 'Z' {
-		return 0, false
-	}
-	peOff := int64(binary.LittleEndian.Uint32(dos[0x3C:0x40]))
-	if peOff <= 0 || peOff > 1024*1024 {
-		return 0, false
-	}
-	var hdr [24 + 64]byte
-	if _, err := f.ReadAt(hdr[:], peOff); err != nil {
-		return 0, false
-	}
+	hdr := buf[peOff:]
 	if hdr[0] != 'P' || hdr[1] != 'E' || hdr[2] != 0 || hdr[3] != 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	optMagic := binary.LittleEndian.Uint16(hdr[24:26])
 	if optMagic != 0x10B && optMagic != 0x20B {
-		return 0, false
+		return 0, 0, false
 	}
+	stamp := binary.LittleEndian.Uint32(hdr[8:12])
 	soi := binary.LittleEndian.Uint32(hdr[24+56 : 24+60])
 	if soi == 0 {
-		return 0, false
+		return 0, 0, false
 	}
-	return soi, true
+	return stamp, soi, true
+}
+
+// readPEStampAndSize reads COFF TimeDateStamp and SizeOfImage from a PE/PE32+ file on disk.
+func readPEStampAndSize(path string) (uint32, uint32, bool) {
+	if strings.TrimSpace(path) == "" {
+		return 0, 0, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+
+	var buf [4096]byte
+	n, err := f.ReadAt(buf[:], 0)
+	if n < 64 && err != nil {
+		return 0, 0, false
+	}
+	return parsePEHeaderStampAndSize(buf[:n])
+}
+
+// readPESizeOfImage reads SizeOfImage from a PE/PE32+ file header on disk.
+func readPESizeOfImage(path string) (uint32, bool) {
+	_, soi, ok := readPEStampAndSize(path)
+	return soi, ok
+}
+
+// readRemoteModulePEStampAndSize reads the in-memory PE header of a module loaded at modBase in pid.
+func readRemoteModulePEStampAndSize(pid uint32, modBase uintptr) (uint32, uint32, bool) {
+	if pid == 0 || modBase == 0 {
+		return 0, 0, false
+	}
+	enableDebugPrivilegeOnce()
+	hProc, err := windows.OpenProcess(windows.PROCESS_VM_READ|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer windows.CloseHandle(hProc)
+
+	var buf [4096]byte
+	var nRead uintptr
+	r1, _, _ := procReadProcessMemory.Call(
+		uintptr(hProc),
+		modBase,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&nRead)),
+	)
+	if r1 == 0 || nRead < 64 {
+		return 0, 0, false
+	}
+	return parsePEHeaderStampAndSize(buf[:int(nRead)])
 }
 
 // checkShieldModuleState reports whether snc-env-guard*.dll is loaded in pid and whether
-// the mapped module is stale (loaded from an .old. path or SizeOfImage mismatches dllPath on disk).
+// the mapped module is stale (loaded from an .old. path, or SizeOfImage / TimeDateStamp mismatches dllPath on disk).
 func checkShieldModuleState(pid uint32, dllPath string) (loaded bool, stale bool) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPMODULE|windows.TH32CS_SNAPMODULE32, pid)
 	if err != nil {
@@ -279,8 +317,14 @@ func checkShieldModuleState(pid uint32, dllPath string) (loaded bool, stale bool
 				} else if _, stErr := os.Stat(target); stErr != nil {
 					target = dllPath
 				}
-				if expectedSOI, ok := readPESizeOfImage(target); ok && me.ModBaseSize != expectedSOI {
-					stale = true
+				if expectedStamp, expectedSOI, ok := readPEStampAndSize(target); ok {
+					if me.ModBaseSize != expectedSOI {
+						stale = true
+					} else if expectedStamp != 0 {
+						if remoteStamp, _, remoteOK := readRemoteModulePEStampAndSize(pid, me.ModBaseAddr); remoteOK && remoteStamp != expectedStamp {
+							stale = true
+						}
+					}
 				}
 			}
 			return loaded, stale

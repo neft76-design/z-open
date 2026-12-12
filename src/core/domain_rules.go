@@ -11,9 +11,7 @@ import (
 )
 
 const (
-	BuiltInWhitelistGroupID  = "ru-whitelist"
-	BuiltInDPIYouTubeGroupID = "dpi-youtube"
-	BuiltInDPIDiscordGroupID = "dpi-discord"
+	BuiltInWhitelistGroupID = "ru-whitelist"
 )
 
 // DomainRule binds a normalized DNS suffix (TLD/zone or hostname) to a routing target:
@@ -114,66 +112,8 @@ func DefaultRussianWhitelistGroup() DomainGroup {
 	}
 }
 
-var defaultDPIYouTubeRaw = []string{
-	// Основные домены YouTube (Web, Mobile, Music, Studio, TV, Kids, Gaming)
-	"youtube.com", "youtu.be", "yt.be", "youtubekids.com", "youtube-nocookie.com",
-	"withyoutube.com", "youtubeeducation.com", "youtubegaming.com",
-	// Видеопотоки, превью, аватары и CDN (googlevideo / ytimg / ggpht / googleusercontent)
-	"googlevideo.com", "ytimg.com", "ytimg.l.google.com",
-	"yt3.ggpht.com", "yt4.ggpht.com", "yt3.googleusercontent.com", "lh3.googleusercontent.com",
-	// Внутренний API плеера, защита botguard и загрузка видео
-	"youtubei.googleapis.com", "youtube.googleapis.com", "youtubeembeddedplayer.googleapis.com",
-	"jnn-pa.googleapis.com", "youtube-ui.l.google.com", "wide-youtube.l.google.com",
-	"yt-video-upload.l.google.com",
-	// Ресурсы плеера и шрифты
-	"www.gstatic.com", "fonts.gstatic.com", "fonts.googleapis.com", "play.google.com",
-}
-
-var defaultDPIDiscordRaw = []string{
-	// Основные домены веб-клиента, приглашений, API и статуса
-	"discord.com", "discord.gg", "discord.co", "discord.app", "dis.gd",
-	"discord.new", "discord.store", "discord.design", "discord.dev",
-	"discord.gift", "discord.gifts", "discord.status", "discordstatus.com",
-	"discordmerch.com",
-	// Медиа, вложения, CDN, обновления клиента и голосовые серверы (WebRTC / Voice)
-	"discord.media", "discordapp.com", "discordapp.net", "discordcdn.com",
-	"discord-attachments-uploads-prd.storage.googleapis.com",
-	// Встроенные активности и игры Discord
-	"discord-activities.com", "discordactivities.com", "discordpartygames.com",
-	"discordsays.com", "discordsez.com",
-}
-
-// DefaultDPIYouTubeGroup builds the built-in YouTube preset for the parallel DPI-Direct (Zapret) pool.
-func DefaultDPIYouTubeGroup() DomainGroup {
-	domains, _ := ParseDomainListText(strings.Join(defaultDPIYouTubeRaw, "\n"))
-	return DomainGroup{
-		ID:          BuiltInDPIYouTubeGroupID,
-		Name:        "YouTube (видео, медиа и CDN)",
-		Description: "YouTube, YouTube Music, googlevideo, превью ytimg, аватары ggpht и API плеера (при выключенном DPI-Direct безопасно идёт через VPN)",
-		BuiltIn:     true,
-		Enabled:     true,
-		Target:      TargetDPIDirect,
-		Domains:     domains,
-	}
-}
-
-// DefaultDPIDiscordGroup builds the built-in Discord preset for the parallel DPI-Direct (Zapret) pool.
-func DefaultDPIDiscordGroup() DomainGroup {
-	domains, _ := ParseDomainListText(strings.Join(defaultDPIDiscordRaw, "\n"))
-	return DomainGroup{
-		ID:          BuiltInDPIDiscordGroupID,
-		Name:        "Discord (чат, медиа и голос)",
-		Description: "Discord, CDN, вложения, обновления, голосовые серверы discord.media и UDP-голос (при выключенном DPI-Direct безопасно идёт через VPN)",
-		BuiltIn:     true,
-		Enabled:     true,
-		Target:      TargetDPIDirect,
-		Domains:     domains,
-	}
-}
-
 // DefaultDomainRouting returns the standard preset:
 // .ru, .рф (xn--p1ai), localhost + Белый список РФ -> DIRECT;
-// YouTube + Discord -> DPI-Direct (fallback to pool1 when Zapret is OFF);
 // all other domains -> pool1 by default.
 func DefaultDomainRouting() *DomainRoutingConfig {
 	return &DomainRoutingConfig{
@@ -187,8 +127,6 @@ func DefaultDomainRouting() *DomainRoutingConfig {
 		SiteRules: []DomainRule{},
 		Groups: []DomainGroup{
 			DefaultRussianWhitelistGroup(),
-			DefaultDPIYouTubeGroup(),
-			DefaultDPIDiscordGroup(),
 		},
 	}
 }
@@ -198,34 +136,39 @@ func (c *DomainRoutingConfig) EnsureBuiltInGroups() {
 	if c == nil {
 		return
 	}
-	has := make(map[string]bool, len(c.Groups))
+	has := false
 	for _, g := range c.Groups {
-		has[strings.ToLower(strings.TrimSpace(g.ID))] = true
+		if strings.EqualFold(strings.TrimSpace(g.ID), BuiltInWhitelistGroupID) {
+			has = true
+			break
+		}
 	}
-	if !has[BuiltInWhitelistGroupID] {
+	if !has {
 		c.Groups = append([]DomainGroup{DefaultRussianWhitelistGroup()}, c.Groups...)
-	}
-	if !has[BuiltInDPIYouTubeGroupID] {
-		c.Groups = append(c.Groups, DefaultDPIYouTubeGroup())
-	}
-	if !has[BuiltInDPIDiscordGroupID] {
-		c.Groups = append(c.Groups, DefaultDPIDiscordGroup())
 	}
 }
 
-// NormalizeDefaults ensures valid defaults, deduplicates by pattern (last wins), and sorts rules
-// from longest pattern to shortest for predictable longest-suffix priority.
+// NormalizeDefaults ensures valid defaults, migrates legacy "dpi-direct" targets/groups,
+// deduplicates by pattern (last wins), and sorts rules from longest pattern to shortest.
 func (c *DomainRoutingConfig) NormalizeDefaults() {
 	if c == nil {
 		return
 	}
 	def := strings.ToLower(strings.TrimSpace(c.DefaultTarget))
-	if def == "" {
+	if def == "" || def == "dpi-direct" {
 		def = "pool1"
 	}
 	c.DefaultTarget = def
-	c.ZoneRules = dedupeAndSortRules(c.ZoneRules)
-	c.SiteRules = dedupeAndSortRules(c.SiteRules)
+	migrateRules := func(in []DomainRule) []DomainRule {
+		for i := range in {
+			if strings.EqualFold(strings.TrimSpace(in[i].Target), "dpi-direct") {
+				in[i].Target = def
+			}
+		}
+		return dedupeAndSortRules(in)
+	}
+	c.ZoneRules = migrateRules(c.ZoneRules)
+	c.SiteRules = migrateRules(c.SiteRules)
 	if len(c.Groups) > 0 {
 		seenG := make(map[string]bool, len(c.Groups))
 		cleanG := make([]DomainGroup, 0, len(c.Groups))
@@ -234,10 +177,15 @@ func (c *DomainRoutingConfig) NormalizeDefaults() {
 			if gid == "" || seenG[gid] {
 				continue
 			}
-			seenG[gid] = true
 			tgt := strings.ToLower(strings.TrimSpace(g.Target))
+			if (gid == "dpi-youtube" || gid == "dpi-discord") && (g.BuiltIn || tgt == "dpi-direct") {
+				continue
+			}
+			seenG[gid] = true
 			if tgt == "" {
 				tgt = "direct"
+			} else if tgt == "dpi-direct" {
+				tgt = def
 			}
 			g.ID = gid
 			g.Target = tgt
@@ -248,38 +196,36 @@ func (c *DomainRoutingConfig) NormalizeDefaults() {
 	}
 }
 
-// HasDirectRules reports whether domain routing can direct any domain/group/site out of a VPN pool directly
-// (either regular DIRECT or parallel DPI-Direct via Zapret).
+// HasDirectRules reports whether domain routing can direct any domain/group/site out of a VPN pool directly.
 func (c *DomainRoutingConfig) HasDirectRules() bool {
 	if c == nil || !c.Enabled {
 		return false
 	}
-	isDirectLike := func(t string) bool {
-		lt := strings.ToLower(strings.TrimSpace(t))
-		return lt == "direct" || lt == TargetDPIDirect
+	isDirect := func(t string) bool {
+		return strings.ToLower(strings.TrimSpace(t)) == "direct"
 	}
-	if isDirectLike(c.DefaultTarget) {
+	if isDirect(c.DefaultTarget) {
 		return true
 	}
 	for _, r := range c.ZoneRules {
-		if isDirectLike(r.Target) {
+		if isDirect(r.Target) {
 			return true
 		}
 	}
 	for _, r := range c.SiteRules {
-		if isDirectLike(r.Target) {
+		if isDirect(r.Target) {
 			return true
 		}
 	}
 	for _, g := range c.Groups {
-		if g.Enabled && len(g.Domains) > 0 && isDirectLike(g.Target) {
+		if g.Enabled && len(g.Domains) > 0 && isDirect(g.Target) {
 			return true
 		}
 	}
 	return false
 }
 
-// CollectDomainsForTarget returns all normalized domains/zones/group entries routed to target (e.g. "dpi-direct" or "direct").
+// CollectDomainsForTarget returns all normalized domains/zones/group entries routed to target (e.g. "direct").
 func (c *DomainRoutingConfig) CollectDomainsForTarget(target string) []string {
 	if c == nil || !c.Enabled {
 		return nil
@@ -883,28 +829,17 @@ func (c *DomainRoutingConfig) ResetBuiltInGroup(id string) error {
 		return errors.New("nil domain routing config")
 	}
 	key := strings.ToLower(strings.TrimSpace(id))
-	var def DomainGroup
-	switch key {
-	case BuiltInWhitelistGroupID:
-		def = DefaultRussianWhitelistGroup()
-	case BuiltInDPIYouTubeGroupID:
-		def = DefaultDPIYouTubeGroup()
-	case BuiltInDPIDiscordGroupID:
-		def = DefaultDPIDiscordGroup()
-	default:
+	if key != BuiltInWhitelistGroupID {
 		return fmt.Errorf("неизвестная встроенная группа %q", id)
 	}
+	def := DefaultRussianWhitelistGroup()
 	for i := range c.Groups {
 		if strings.EqualFold(c.Groups[i].ID, key) {
 			c.Groups[i] = def
 			return nil
 		}
 	}
-	if key == BuiltInWhitelistGroupID {
-		c.Groups = append([]DomainGroup{def}, c.Groups...)
-	} else {
-		c.Groups = append(c.Groups, def)
-	}
+	c.Groups = append([]DomainGroup{def}, c.Groups...)
 	return nil
 }
 
@@ -1056,7 +991,7 @@ func NormalizeSiteInput(raw string) (pattern string, display string, err error) 
 
 func normalizeRuleTarget(target string, validPools []string) (string, error) {
 	t := strings.ToLower(strings.TrimSpace(target))
-	if t == "direct" || t == TargetDPIDirect {
+	if t == "direct" {
 		return t, nil
 	}
 	for _, vp := range validPools {

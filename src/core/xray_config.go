@@ -32,7 +32,6 @@ type RoutingEngineOptions struct {
 	UplinkInterface   string
 	SystemWideDefault bool
 	DirectApps        []string
-	ZapretActive      bool
 	StrictVPN         bool
 }
 
@@ -245,12 +244,6 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 		if t == "direct" {
 			return "direct"
 		}
-		if t == TargetDPIDirect {
-			if opts.ZapretActive {
-				return "direct"
-			}
-			return "proxy"
-		}
 		if t == "" || t == selfID {
 			return "proxy"
 		}
@@ -258,6 +251,13 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 			return t
 		}
 		return "proxy"
+	}
+	hasPeerRelay := false
+	for pid, port := range relayPorts {
+		if pid != selfID && port > 0 {
+			hasPeerRelay = true
+			break
+		}
 	}
 
 	inbounds := []any{
@@ -298,7 +298,7 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 	var dnsBlock map[string]any
 	if opts.StrictVPN {
 		selfPort := relayPorts[selfID]
-		if selfPort > 0 {
+		if selfPort > 0 && hasPeerRelay {
 			inbounds = append(inbounds, map[string]any{
 				"tag":      "relay-in",
 				"listen":   "127.0.0.1",
@@ -352,7 +352,7 @@ func BuildXrayConfigWithOptions(tun TunConfig, serverAddr string, outbound *VPNO
 		drCopy.NormalizeDefaults()
 
 		selfPort := relayPorts[selfID]
-		if selfPort > 0 {
+		if selfPort > 0 && hasPeerRelay {
 			inbounds = append(inbounds, map[string]any{
 				"tag":      "relay-in",
 				"listen":   "127.0.0.1",

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,8 +167,8 @@ func TestDomainRoutingClientBindings(t *testing.T) {
 	if st, err = app.UpsertDomainGroup("", "Dev AI", "Tools", "pool2", true, "openai.com\nclaude.ai"); err != nil {
 		t.Fatalf("UpsertDomainGroup failed: %v", err)
 	}
-	if len(st.DomainRouting.Groups) != 4 {
-		t.Fatalf("expected 4 groups (3 built-in + 1 custom), got %d", len(st.DomainRouting.Groups))
+	if len(st.DomainRouting.Groups) != 2 {
+		t.Fatalf("expected 2 groups (1 built-in + 1 custom), got %d", len(st.DomainRouting.Groups))
 	}
 	customID := st.DomainRouting.Groups[len(st.DomainRouting.Groups)-1].ID
 	if st, err = app.SetDomainGroupEnabled(core.BuiltInWhitelistGroupID, false); err != nil {
@@ -538,7 +539,7 @@ func TestWhitelistAppsPresetAndPointOverrides(t *testing.T) {
 
 func TestEvaluateKillSwitchState(t *testing.T) {
 	// 1. No static WFP barriers -> off
-	ksOff := evaluateKillSwitchState(true, true, true, false, false, &wfp.BarrierStatus{}, nil)
+	ksOff := evaluateKillSwitchState(true, true, false, &wfp.BarrierStatus{}, nil)
 	if ksOff.Mode != "off" || ksOff.Scope != "none" || ksOff.Active || ksOff.Triggered {
 		t.Fatalf("expected kill_switch off, got %+v", ksOff)
 	}
@@ -549,19 +550,19 @@ func TestEvaluateKillSwitchState(t *testing.T) {
 		{PoolSpecState: PoolSpecState{ID: "pool2"}, Up: true},
 	}
 	vbActive := &wfp.BarrierStatus{BootTimeFilters: 18, PersistentFilters: 22, TunnelFilters: 16}
-	ksArmedPool := evaluateKillSwitchState(true, false, true, false, true, vbActive, poolsUp)
+	ksArmedPool := evaluateKillSwitchState(true, false, true, vbActive, poolsUp)
 	if ksArmedPool.Mode != "armed" || ksArmedPool.Scope != "pool_fail_closed" || !ksArmedPool.Active || ksArmedPool.Triggered {
 		t.Fatalf("expected pool_fail_closed armed, got %+v", ksArmedPool)
 	}
 
 	// 3. Armed in strict_global mode when all pools UP
-	ksArmedStrict := evaluateKillSwitchState(true, true, true, false, true, vbActive, poolsUp)
+	ksArmedStrict := evaluateKillSwitchState(true, true, true, vbActive, poolsUp)
 	if ksArmedStrict.Mode != "armed" || ksArmedStrict.Scope != "strict_global" || !ksArmedStrict.Active || ksArmedStrict.Triggered {
 		t.Fatalf("expected strict_global armed, got %+v", ksArmedStrict)
 	}
 
 	// 4. Triggered when service stopped while static WFP barriers remain active
-	ksStopped := evaluateKillSwitchState(true, true, true, false, false, vbActive, poolsUp)
+	ksStopped := evaluateKillSwitchState(true, true, false, vbActive, poolsUp)
 	if ksStopped.Mode != "triggered" || !ksStopped.Triggered || ksStopped.Scope != "strict_global" || len(ksStopped.BlockedPools) != 2 {
 		t.Fatalf("expected triggered when service stopped, got %+v", ksStopped)
 	}
@@ -570,7 +571,7 @@ func TestEvaluateKillSwitchState(t *testing.T) {
 	poolsP1Down := []PoolView{
 		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: false},
 	}
-	ksP1Down := evaluateKillSwitchState(true, true, true, false, true, &wfp.BarrierStatus{BootTimeFilters: 18, PersistentFilters: 22, TunnelFilters: 0}, poolsP1Down)
+	ksP1Down := evaluateKillSwitchState(true, true, true, &wfp.BarrierStatus{BootTimeFilters: 18, PersistentFilters: 22, TunnelFilters: 0}, poolsP1Down)
 	if ksP1Down.Mode != "triggered" || !ksP1Down.Triggered || len(ksP1Down.BlockedPools) != 1 || ksP1Down.BlockedPools[0] != "pool1" {
 		t.Fatalf("expected triggered when pool1 down in strict_global, got %+v", ksP1Down)
 	}
@@ -580,7 +581,7 @@ func TestEvaluateKillSwitchState(t *testing.T) {
 		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: true},
 		{PoolSpecState: PoolSpecState{ID: "pool2"}, Up: false, Paused: true},
 	}
-	ksP2Down := evaluateKillSwitchState(true, false, true, false, true, vbActive, poolsP2Down)
+	ksP2Down := evaluateKillSwitchState(true, false, true, vbActive, poolsP2Down)
 	if ksP2Down.Mode != "triggered" || !ksP2Down.Triggered || len(ksP2Down.BlockedPools) != 1 || ksP2Down.BlockedPools[0] != "pool2" {
 		t.Fatalf("expected triggered for down pool2, got %+v", ksP2Down)
 	}
@@ -589,13 +590,13 @@ func TestEvaluateKillSwitchState(t *testing.T) {
 	poolsDegraded := []PoolView{
 		{PoolSpecState: PoolSpecState{ID: "pool1"}, Up: true, Degraded: true, HealthError: "i/o timeout"},
 	}
-	ksDegraded := evaluateKillSwitchStateWithHealth(true, true, true, false, true, vbActive, poolsDegraded, &ipc.NetworkHealthStatus{UplinkOnline: true})
+	ksDegraded := evaluateKillSwitchStateWithHealth(true, true, true, vbActive, poolsDegraded, &ipc.NetworkHealthStatus{UplinkOnline: true})
 	if ksDegraded.Mode != "degraded" || !ksDegraded.Triggered || !strings.Contains(ksDegraded.Reason, "i/o timeout") {
 		t.Fatalf("expected degraded kill_switch when live tunnel probe fails, got %+v", ksDegraded)
 	}
 
 	// 8. Triggered when physical uplink goes offline
-	ksOffline := evaluateKillSwitchStateWithHealth(true, true, true, false, true, vbActive, poolsUp, &ipc.NetworkHealthStatus{UplinkOnline: false})
+	ksOffline := evaluateKillSwitchStateWithHealth(true, true, true, vbActive, poolsUp, &ipc.NetworkHealthStatus{UplinkOnline: false})
 	if ksOffline.Mode != "triggered" || !ksOffline.Triggered {
 		t.Fatalf("expected triggered when physical uplink is offline, got %+v", ksOffline)
 	}
@@ -619,5 +620,39 @@ func TestIsManagedServiceExe(t *testing.T) {
 		if got := isManagedServiceExe(tc.path, dataDir, binDir); got != tc.want {
 			t.Errorf("isManagedServiceExe(%q) = %v, want %v", tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestWhitelistMaxHelperDiscovery(t *testing.T) {
+	root := t.TempDir()
+	maxDir := filepath.Join(root, "MAX")
+	helperDir := filepath.Join(maxDir, "max-service")
+	if err := os.MkdirAll(helperDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	maxExe := filepath.Join(maxDir, "MAX.exe")
+	helperExe := filepath.Join(helperDir, "max-service.exe")
+	if err := os.WriteFile(maxExe, []byte("MZ-stub"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helperExe, []byte("MZ-stub"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var snap VaultData
+	_, activePaths := buildWhitelistAppViews(snap, map[string]string{"ru-app-max": maxExe}, "direct")
+
+	hasMain := false
+	hasHelper := false
+	for _, p := range activePaths {
+		if strings.EqualFold(filepath.Clean(p), filepath.Clean(maxExe)) {
+			hasMain = true
+		}
+		if strings.EqualFold(filepath.Clean(p), filepath.Clean(helperExe)) {
+			hasHelper = true
+		}
+	}
+	if !hasMain || !hasHelper {
+		t.Fatalf("expected both MAX.exe and max-service.exe in activePaths, got %v", activePaths)
 	}
 }

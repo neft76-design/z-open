@@ -33,15 +33,16 @@ type sncService struct {
 }
 
 func (s *sncService) Execute(args []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
+	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent
 	changes <- svc.Status{State: svc.StartPending}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	powerResumeCh := make(chan string, 4)
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runController(ctx, s.pol, s.outbounds)
+		errCh <- runController(ctx, s.pol, s.outbounds, powerResumeCh)
 	}()
 
 	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
@@ -60,6 +61,18 @@ func (s *sncService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 			switch c.Cmd {
 			case svc.Interrogate:
 				changes <- c.CurrentStatus
+			case svc.PowerEvent:
+				// 7 = PBT_APMRESUMESUSPEND, 18 = PBT_APMRESUMEAUTOMATIC (Modern Standby & S3)
+				if c.EventType == 7 || c.EventType == 18 {
+					evName := "PBT_APMRESUMEAUTOMATIC"
+					if c.EventType == 7 {
+						evName = "PBT_APMRESUMESUSPEND"
+					}
+					select {
+					case powerResumeCh <- evName:
+					default:
+					}
+				}
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
 				cancel()
@@ -78,11 +91,12 @@ func (s *sncService) Execute(args []string, r <-chan svc.ChangeRequest, changes 
 }
 
 type poolWorker struct {
-	slot     int
-	spec     core.VpnPoolSpec
-	outbound *core.VPNOutboundConfig
-	localIP  string
-	runner   *xray.Runner
+	slot       int
+	spec       core.VpnPoolSpec
+	outbound   *core.VPNOutboundConfig
+	localIP    string
+	runner     *xray.Runner
+	relayPorts map[string]uint16
 
 	mu               sync.Mutex
 	cfgJSON          []byte
@@ -230,103 +244,55 @@ func detectPhysicalUplinkWithRetry(ctx context.Context, required bool) (*xray.Up
 	}
 }
 
-func handleZapretControlCommand(req ControlRequest, zapretMgr *ZapretManager) (ControlResponse, bool) {
-	switch strings.ToLower(strings.TrimSpace(req.Cmd)) {
-	case "zapret-status":
-		return ControlResponse{
-			OK:          true,
-			Zapret:      zapretMgr.Status(),
-			ZapretProbe: zapretMgr.GetProbeStatus(),
-		}, true
-	case "zapret-apply-strategy":
-		if err := zapretMgr.ApplyStrategy(req.StrategyID, req.CustomArgs); err != nil {
-			return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status()}, true
+// waitForReachablePhysicalUplink waits briefly after wake for the physical NIC to pass direct DNS packets
+// before bringing up Wintun so WLAN AutoConfig NCSI checks are not tripped prematurely.
+func waitForReachablePhysicalUplink(ctx context.Context, maxWait time.Duration) *xray.UplinkInterface {
+	if maxWait <= 0 {
+		maxWait = 12 * time.Second
+	}
+	deadline := time.Now().Add(maxWait)
+	var lastUp *xray.UplinkInterface
+	for {
+		if ctx.Err() != nil {
+			return lastUp
 		}
-		return ControlResponse{OK: true, Zapret: zapretMgr.Status()}, true
-	case "zapret-toggle":
-		en := true
-		if req.Enabled != nil {
-			en = *req.Enabled
+		if up, err := xray.DetectPhysicalUplink(); err == nil && up != nil && up.Index > 0 {
+			lastUp = up
+			if _, dErr := xray.ProbeUDPDNSContext(ctx, "ya.ru", "77.88.8.8", 1200*time.Millisecond, up.Index, ""); dErr == nil {
+				return up
+			}
+			if ctx.Err() == nil {
+				if _, dErr2 := xray.ProbeUDPDNSContext(ctx, "google.com", "8.8.8.8", 1200*time.Millisecond, up.Index, ""); dErr2 == nil {
+					return up
+				}
+			}
 		}
-		if err := zapretMgr.SetEnabled(en); err != nil {
-			return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status()}, true
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return lastUp
 		}
-		return ControlResponse{OK: true, Zapret: zapretMgr.Status()}, true
-	case "zapret-probe-start":
-		st, err := zapretMgr.StartProbe(req)
-		if err != nil {
-			return ControlResponse{OK: false, Error: err.Error(), Zapret: zapretMgr.Status(), ZapretProbe: st}, true
+		select {
+		case <-ctx.Done():
+			return lastUp
+		case <-time.After(500 * time.Millisecond):
 		}
-		return ControlResponse{OK: true, Zapret: zapretMgr.Status(), ZapretProbe: st}, true
-	case "zapret-probe-status":
-		return ControlResponse{
-			OK:          true,
-			Zapret:      zapretMgr.Status(),
-			ZapretProbe: zapretMgr.GetProbeStatus(),
-		}, true
-	case "zapret-probe-cancel":
-		zapretMgr.CancelProbe()
-		return ControlResponse{
-			OK:          true,
-			Zapret:      zapretMgr.Status(),
-			ZapretProbe: zapretMgr.GetProbeStatus(),
-		}, true
-	default:
-		return ControlResponse{}, false
 	}
 }
 
-func runDPIDirectOnlyController(ctx context.Context, pol *core.PoolPolicy, wfpMgr *wfp.Manager) error {
-	// Ensure no stale SNC fail-closed WFP filters remain when running standalone DPI-Direct without VPN pools.
-	if err := wfpMgr.ClearAll(); err != nil {
-		log.Printf("warn: clear WFP barriers in standalone DPI-Direct mode: %v", err)
-	}
-	uplink, err := detectPhysicalUplinkWithRetry(ctx, true)
-	if err != nil {
-		return err
-	}
-	zapretMgr := NewZapretManager(pol, uplink.Index, nil)
-	if err := zapretMgr.Start(); err != nil {
-		return fmt.Errorf("DPI-Direct standalone startup failed: %w", err)
-	}
-	defer zapretMgr.Stop()
+var procDnsFlushResolverCache = windows.NewLazySystemDLL("dnsapi.dll").NewProc("DnsFlushResolverCache")
 
-	watchCtx, watchCancel := context.WithCancel(ctx)
-	var bgWg sync.WaitGroup
-	bgWg.Add(1)
-	go func() {
-		defer bgWg.Done()
-		err := ServeControlPipe(watchCtx, func(req ControlRequest) ControlResponse {
-			if strings.TrimSpace(req.Cmd) == "" || strings.EqualFold(strings.TrimSpace(req.Cmd), "status") {
-				return buildControlStatus(nil, wfpMgr, zapretMgr)
-			}
-			if resp, handled := handleZapretControlCommand(req, zapretMgr); handled {
-				resp.DPIDirectOnly = true
-				return resp
-			}
-			return ControlResponse{OK: false, DPIDirectOnly: true, Error: fmt.Sprintf("unsupported command %q in standalone DPI-Direct mode", req.Cmd)}
-		})
-		if err != nil {
-			log.Printf("control pipe stopped: %v", err)
-		}
-	}()
-
-	log.Printf("Standalone DPI-Direct controller active (ifIndex=%d, WFP barriers=0)", uplink.Index)
-	<-ctx.Done()
-	watchCancel()
-	bgWg.Wait()
-	return nil
+func flushWindowsDNSCache() {
+	r1, _, err := procDnsFlushResolverCache.Call()
+	if r1 == 0 {
+		log.Printf("warn: DnsFlushResolverCache failed: %v", err)
+	}
 }
 
 // runController enforces the strict startup & multi-pool isolation invariants:
 //  1. Apply and read-back verify WFP BOOTTIME + PERSISTENT barriers BEFORE starting any tunnel.
 //  2. Validate Xray-core JSON configs via stdin for every configured VPN pool.
 //  3. Launch SharedStatePublisher, ProcessWatcher, Named Pipe admin IPC, and N concurrent pool workers.
-func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.VPNOutboundConfig) error {
+func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.VPNOutboundConfig, powerResumeCh <-chan string) error {
 	wfpMgr := wfp.NewManager()
-	if pol.IsDPIDirectOnly() {
-		return runDPIDirectOnlyController(ctx, pol, wfpMgr)
-	}
 	if err := wfpMgr.ApplyStaticBarriers(pol); err != nil {
 		return fmt.Errorf("apply static WFP barriers: %w", err)
 	}
@@ -350,7 +316,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 	for _, pool := range pools {
 		allVpnIPs = append(allVpnIPs, pool.VpnServerIPs...)
 	}
-	if pol.SystemWideDefault || pol.HasZapretActive() {
+	if pol.SystemWideDefault {
 		var uErr error
 		uplink, uErr = detectPhysicalUplinkWithRetry(ctx, pol.SystemWideDefault)
 		if uErr != nil {
@@ -361,16 +327,11 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		}
 	}
 
-	physIdx := 0
-	if uplink != nil {
-		physIdx = uplink.Index
-	}
-	zapretMgr := NewZapretManager(pol, physIdx, allVpnIPs)
-
 	uplinkTr := newUplinkTracker(uplink)
+	relayPorts := allocatePoolRelayPorts(pools)
 	workers := make([]*poolWorker, len(pools))
 	for i, pool := range pools {
-		cfgJSON, runner, err := buildPoolEngineAndConfig(pol, pool, outbounds[i], uplinkName)
+		cfgJSON, runner, err := buildPoolEngineAndConfig(pol, pool, outbounds[i], uplinkName, relayPorts)
 		if err != nil {
 			return fmt.Errorf("pool %s config: %w", pool.ID, err)
 		}
@@ -390,13 +351,14 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 			return err
 		}
 		workers[i] = &poolWorker{
-			slot:     i,
-			spec:     pool,
-			outbound: outbounds[i],
-			cfgJSON:  cfgJSON,
-			localIP:  lip,
-			runner:   runner,
-			notify:   make(chan struct{}, 4),
+			slot:       i,
+			spec:       pool,
+			outbound:   outbounds[i],
+			cfgJSON:    cfgJSON,
+			localIP:    lip,
+			runner:     runner,
+			relayPorts: relayPorts,
+			notify:     make(chan struct{}, 4),
 		}
 	}
 
@@ -419,8 +381,10 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 	}
 
 	defer func() {
-		zapretMgr.Stop()
 		pub.ClearLiveState()
+		if err := wfpMgr.CloseDynamicDirectSession(); err != nil {
+			log.Printf("warn: close dynamic direct WFP session on exit: %v", err)
+		}
 		if err := wfpMgr.RevokeTunnelPermits(); err != nil {
 			log.Printf("warn: revoke TUN permits on exit: %v", err)
 		}
@@ -434,33 +398,83 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		}
 	}()
 
-	if pol.HasZapretActive() {
-		if zErr := zapretMgr.Start(); zErr != nil {
-			log.Printf("warn: DPI-Direct zapret startup failed (VPN pools continue normally): %v", zErr)
-		}
-	}
-
 	healthMon := NewNetworkHealthMonitor(pol, workers, uplinkTr, allVpnIPs)
+	watcher := NewProcessWatcher(pol, dllPath, pub, wfpMgr)
 
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	var bgWg sync.WaitGroup
 	bgWg.Add(3)
 	go func() {
 		defer bgWg.Done()
-		NewProcessWatcher(pol, dllPath, pub, wfpMgr).Run(watchCtx)
+		watcher.Run(watchCtx)
 	}()
 	go func() {
 		defer bgWg.Done()
 		healthMon.Run(watchCtx)
 	}()
+	if powerResumeCh != nil {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			for {
+				var evName string
+				select {
+				case <-watchCtx.Done():
+					return
+				case evName = <-powerResumeCh:
+				}
+				// Coalesce burst resume notifications while Wi-Fi/DHCP/NLA settles after wake.
+				timer := time.NewTimer(5 * time.Second)
+				debouncing := true
+				for debouncing {
+					select {
+					case <-watchCtx.Done():
+						timer.Stop()
+						return
+					case ev2 := <-powerResumeCh:
+						evName = ev2
+					case <-timer.C:
+						debouncing = false
+					}
+				}
+				log.Printf("power: Windows resume (%s); refreshing physical uplink, DNS cache, SHM and tunnels", evName)
+				liveUp := waitForReachablePhysicalUplink(watchCtx, 12*time.Second)
+				if liveUp != nil {
+					log.Printf("Physical uplink detected: %q (ifIndex=%d)", liveUp.Name, liveUp.Index)
+					prev := uplinkTr.Get()
+					if prev != nil && (prev.Index != liveUp.Index || prev.GatewayIP != liveUp.GatewayIP || !strings.EqualFold(prev.Name, liveUp.Name)) {
+						xray.CleanupSystemWideBypassRoutes(prev, allVpnIPs)
+					}
+					uplinkTr.Set(liveUp)
+					pub.SetPhysicalUplink(uint32(liveUp.Index))
+					if pol.SystemWideDefault {
+						if rErr := xray.EnsureSystemWideBypassRoutes(liveUp, allVpnIPs); rErr != nil {
+							log.Printf("warn: power resume ensure /32 bypass routes failed: %v", rErr)
+						}
+					}
+				}
+				flushWindowsDNSCache()
+				watcher.TriggerRescan()
+				healthMon.RecordHeal("пробуждение Windows (" + evName + ")")
+				for _, w := range workers {
+					if w.isPaused() {
+						continue
+					}
+					if liveUp != nil && pol.SystemWideDefault && w.slot == 0 {
+						if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, liveUp.Name, w.relayPorts); bErr == nil {
+							w.setCfgJSON(cfgJSON)
+						}
+					}
+					w.requestRestart("пробуждение Windows (" + evName + ")")
+				}
+			}
+		}()
+	}
 
 	ipcHandler := func(req ControlRequest) ControlResponse {
-		if resp, handled := handleZapretControlCommand(req, zapretMgr); handled {
-			return resp
-		}
 		switch strings.ToLower(strings.TrimSpace(req.Cmd)) {
 		case "", "status":
-			resp := buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp := buildControlStatus(workers, wfpMgr)
 			resp.Health = healthMon.Snapshot()
 			return resp
 		case "stop-pool":
@@ -477,7 +491,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			resp := buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp := buildControlStatus(workers, wfpMgr)
 			resp.Health = healthMon.Snapshot()
 			return resp
 		case "start-pool":
@@ -493,7 +507,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 				}
 				time.Sleep(150 * time.Millisecond)
 			}
-			resp := buildControlStatus(workers, wfpMgr, zapretMgr)
+			resp := buildControlStatus(workers, wfpMgr)
 			resp.Health = healthMon.Snapshot()
 			return resp
 		default:
@@ -513,7 +527,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 		poolWg.Add(1)
 		go func() {
 			defer poolWg.Done()
-			runPoolWorker(ctx, pol, worker, wfpMgr, pub, uplinkTr, zapretMgr, healthMon, allVpnIPs)
+			runPoolWorker(ctx, pol, worker, wfpMgr, pub, watcher, uplinkTr, healthMon, allVpnIPs)
 		}()
 	}
 
@@ -523,7 +537,7 @@ func runController(ctx context.Context, pol *core.PoolPolicy, outbounds []*core.
 	return nil
 }
 
-func refreshWorkerUplinkBinding(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, pub *SharedStatePublisher, uplinkTr *uplinkTracker, zapretMgr *ZapretManager, allVpnIPs []string) (changed bool, live *xray.UplinkInterface) {
+func refreshWorkerUplinkBinding(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, pub *SharedStatePublisher, uplinkTr *uplinkTracker, allVpnIPs []string) (changed bool, live *xray.UplinkInterface) {
 	live, err := xray.DetectPhysicalUplink()
 	if err != nil || live == nil {
 		return false, nil
@@ -537,16 +551,13 @@ func refreshWorkerUplinkBinding(ctx context.Context, pol *core.PoolPolicy, w *po
 	}
 	uplinkTr.Set(live)
 	pub.SetPhysicalUplink(uint32(live.Index))
-	if zapretMgr != nil {
-		zapretMgr.UpdatePhysicalUplink(live.Index)
-	}
-	if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, live.Name); bErr == nil {
+	if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, live.Name, w.relayPorts); bErr == nil {
 		w.setCfgJSON(cfgJSON)
 	}
 	return true, live
 }
 
-func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfpMgr *wfp.Manager, pub *SharedStatePublisher, uplinkTr *uplinkTracker, zapretMgr *ZapretManager, healthMon *NetworkHealthMonitor, allVpnIPs []string) {
+func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfpMgr *wfp.Manager, pub *SharedStatePublisher, watcher *ProcessWatcher, uplinkTr *uplinkTracker, healthMon *NetworkHealthMonitor, allVpnIPs []string) {
 	cleanup := func() {
 		w.setRuntime(false, 0, 0, 0)
 		pub.ClearPoolState(w.slot, pol)
@@ -572,7 +583,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 		curUplink := uplinkTr.Get()
 		if pol.SystemWideDefault && w.slot == 0 {
 			if curUplink != nil {
-				if _, live := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, zapretMgr, allVpnIPs); live != nil {
+				if _, live := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, allVpnIPs); live != nil {
 					curUplink = live
 				}
 			}
@@ -580,10 +591,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 				if waited, _ := detectPhysicalUplinkWithRetry(ctx, false); waited != nil {
 					uplinkTr.Set(waited)
 					pub.SetPhysicalUplink(uint32(waited.Index))
-					if zapretMgr != nil {
-						zapretMgr.UpdatePhysicalUplink(waited.Index)
-					}
-					if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, waited.Name); bErr == nil {
+					if cfgJSON, _, bErr := buildPoolEngineAndConfig(pol, w.spec, w.outbound, waited.Name, w.relayPorts); bErr == nil {
 						w.setCfgJSON(cfgJSON)
 					}
 					curUplink = waited
@@ -668,6 +676,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 		ticker := time.NewTicker(1 * time.Second)
 		healthy := true
 		lastTick := time.Now()
+		lastWallUnix := lastTick.Unix()
 		ticks := 0
 		for healthy {
 			select {
@@ -685,16 +694,22 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 				}
 			case now := <-ticker.C:
 				ticks++
-				if now.Sub(lastTick) > 15*time.Second {
-					log.Printf("pool %s detected Windows sleep/resume gap (%v); refreshing uplink & reconnecting", w.spec.ID, now.Sub(lastTick).Round(time.Second))
+				wallGap := now.Unix() - lastWallUnix
+				monoGap := now.Sub(lastTick)
+				if monoGap > 15*time.Second || wallGap > 15 {
+					log.Printf("pool %s detected Windows sleep/resume gap (mono=%v, wall=%ds); refreshing uplink & reconnecting", w.spec.ID, monoGap.Round(time.Second), wallGap)
 					if pol.SystemWideDefault && w.slot == 0 {
 						waitDeadline := time.Now().Add(8 * time.Second)
 						for time.Now().Before(waitDeadline) {
-							if _, liveUp := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, zapretMgr, allVpnIPs); liveUp != nil {
+							if _, liveUp := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, allVpnIPs); liveUp != nil {
 								break
 							}
 							time.Sleep(500 * time.Millisecond)
 						}
+					}
+					flushWindowsDNSCache()
+					if watcher != nil {
+						watcher.TriggerRescan()
 					}
 					if healthMon != nil {
 						healthMon.RecordHeal("восстановление после сна Windows")
@@ -703,6 +718,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 					break
 				}
 				lastTick = now
+				lastWallUnix = now.Unix()
 
 				if w.isPaused() {
 					healthy = false
@@ -724,7 +740,7 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 					break
 				}
 				if pol.SystemWideDefault && w.slot == 0 && ticks%3 == 0 {
-					changed, liveUp := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, zapretMgr, allVpnIPs)
+					changed, liveUp := refreshWorkerUplinkBinding(ctx, pol, w, pub, uplinkTr, allVpnIPs)
 					if changed && liveUp != nil {
 						log.Printf("pool %s physical uplink changed to %q (ifIndex=%d, gw=%s); reconnecting cleanly", w.spec.ID, liveUp.Name, liveUp.Index, liveUp.GatewayIP)
 						if healthMon != nil {
@@ -738,8 +754,15 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 							log.Printf("pool %s detected missing /32 bypass routes on %q; restoring automatically", w.spec.ID, liveUp.Name)
 							if err := xray.EnsureSystemWideBypassRoutes(liveUp, allVpnIPs); err != nil {
 								log.Printf("warn: restore /32 bypass routes failed: %v", err)
-							} else if healthMon != nil {
-								healthMon.RecordHeal("восстановлены /32-маршруты аплинка")
+							} else {
+								pub.SetPhysicalUplink(uint32(liveUp.Index))
+								flushWindowsDNSCache()
+								if watcher != nil {
+									watcher.TriggerRescan()
+								}
+								if healthMon != nil {
+									healthMon.RecordHeal("восстановлены /32-маршруты аплинка")
+								}
 							}
 						}
 						if !xray.HasSystemWideSplitRoutes(tunInfo.Index) {
@@ -756,6 +779,15 @@ func runPoolWorker(ctx context.Context, pol *core.PoolPolicy, w *poolWorker, wfp
 		}
 		ticker.Stop()
 		cleanup()
+		if ctx.Err() == nil && !w.isPaused() {
+			// Give Wintun handle teardown a short settle window before recreating SNC-Pool1-TUN.
+			select {
+			case <-ctx.Done():
+				cleanup()
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
 	}
 }
 
@@ -786,21 +818,16 @@ func findWorkerByID(workers []*poolWorker, poolID string) *poolWorker {
 	return nil
 }
 
-func buildControlStatus(workers []*poolWorker, wfpMgr *wfp.Manager, zapretMgr *ZapretManager) ControlResponse {
+func buildControlStatus(workers []*poolWorker, wfpMgr *wfp.Manager) ControlResponse {
 	pools := make([]PoolRuntimeStatus, len(workers))
 	for i, w := range workers {
 		pools[i] = w.snapshot()
 	}
 	st, err := wfpMgr.VerifyBarriers()
 	resp := ControlResponse{
-		OK:            err == nil,
-		DPIDirectOnly: len(workers) == 0 && zapretMgr != nil,
-		Pools:         pools,
-		WFP:           st,
-	}
-	if zapretMgr != nil {
-		resp.Zapret = zapretMgr.Status()
-		resp.ZapretProbe = zapretMgr.GetProbeStatus()
+		OK:    err == nil,
+		Pools: pools,
+		WFP:   st,
 	}
 	if err != nil {
 		resp.Error = err.Error()

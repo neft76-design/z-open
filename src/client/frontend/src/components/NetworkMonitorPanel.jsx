@@ -114,14 +114,11 @@ export default function NetworkMonitorPanel({
   demoTriggered = false,
 }) {
   const sysWide = state?.system_wide_default ?? true
-  const vpnEnabled = state?.vpn_enabled ?? true
   const svcRunning = Boolean(state?.service_running)
-  const dpiOnly = Boolean(state?.dpi_direct_only_active)
   const uplink = state?.network_uplink || { online: false }
   const health = state?.network_health || null
   const ks = state?.kill_switch || { mode: 'off', scope: 'none' }
   const wlTarget = (state?.whitelist_target || 'direct').toLowerCase()
-  const z = state?.zapret || {}
   const wfp = state?.wfp || {}
 
   const realTriggered = Boolean(ks.triggered)
@@ -169,9 +166,6 @@ export default function NetworkMonitorPanel({
           subStatus = p.paused
             ? 'Пауза пула · WFP fail-closed активен'
             : 'Туннель недоступен · трафик заблокирован WFP'
-        } else if (dpiOnly || !vpnEnabled) {
-          status = 'standby'
-          subStatus = dpiOnly ? 'Режим «Только DPI-Direct»' : 'VPN-пулы отключены'
         } else if (svcRunning && p.up && !p.paused) {
           if (!probeReachable && hasProbed) {
             status = 'degraded'
@@ -334,60 +328,8 @@ export default function NetworkMonitorPanel({
               : '#64748b',
     })
 
-    // Route 3: DPI-Direct (Zapret / Flowseal) — reflects real winws/WinDivert state (no fake rate)
-    const dpiRunning = Boolean(z.runtime?.running)
-    const dpiDomainsCount = (z.domains || []).length
-    const dpiHasError = Boolean(z.runtime?.last_error) || (z.enabled && !z.installed)
-    let dpiStatus = 'standby'
-    let dpiMeta = ''
-    let dpiEndSub = ''
-
-    if (!uplink.online && z.enabled) {
-      dpiStatus = 'unavailable'
-      dpiMeta = 'Нет физического канала для --wf-iface'
-      dpiEndSub = 'Канал недоступен'
-    } else if (dpiRunning) {
-      // DPI-Direct relies on physical NIC + WinDivert; show active stream when direct NIC carries traffic or idle when quiet
-      dpiStatus = directRateKBps > 0 ? 'active' : 'idle'
-      dpiMeta = `${z.runtime?.strategy_name || z.strategy_id || 'Flowseal'} · доменов: ${dpiDomainsCount}`
-      dpiEndSub = `WinDivert активен (${z.installed_version || 'Zapret'})`
-    } else if (dpiHasError || (svcRunning && z.enabled && !dpiRunning)) {
-      dpiStatus = 'unavailable'
-      dpiMeta = z.runtime?.last_error || (!z.installed ? 'Компонент Zapret не скачан' : 'WinDivert/winws не запущен')
-      dpiEndSub = 'DPI-контур недоступен'
-    } else {
-      dpiStatus = 'standby'
-      dpiMeta = z.installed ? 'Отключён — трафик идёт через VPN' : 'Компонент Zapret не скачан'
-      dpiEndSub = z.installed ? 'Выключен' : 'Не установлен'
-    }
-
-    list.push({
-      id: 'dpi-direct',
-      kind: 'dpi',
-      title: 'DPI-Direct (Zapret / Flowseal)',
-      badge: z.installed_version ? `Flowseal ${z.installed_version}` : 'WinDivert',
-      meta: dpiMeta,
-      subStatus:
-        dpiStatus === 'active'
-          ? 'Параллельный WinDivert-контур активен'
-          : dpiStatus === 'idle'
-            ? 'WinDivert на страже · трафика нет'
-            : dpiMeta,
-      status: dpiStatus,
-      rateKBps: 0,
-      latencyMs: 0,
-      endpointTitle: 'YouTube · Discord (Обход DPI)',
-      endpointSub: dpiEndSub,
-      colorHex:
-        dpiStatus === 'active' || dpiStatus === 'idle'
-          ? '#f59e0b'
-          : dpiStatus === 'unavailable'
-            ? '#f43f5e'
-            : '#64748b',
-    })
-
     return list
-  }, [state, rateMap, historyMap, uplink, health, ks, effectiveKSTriggered, demoTriggered, realTriggered, svcRunning, dpiOnly, vpnEnabled, sysWide, wlTarget, z, wfp])
+  }, [state, rateMap, historyMap, uplink, health, ks, effectiveKSTriggered, demoTriggered, realTriggered, svcRunning, sysWide, wlTarget, wfp])
 
   const totalSvgHeight = routes.length * ROW_H + Math.max(0, routes.length - 1) * ROW_GAP
   const pcY = totalSvgHeight / 2
@@ -970,13 +912,6 @@ export default function NetworkMonitorPanel({
                 className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] flex items-center gap-1"
               >
                 <Layers className="w-3 h-3 text-cyan-300" /> Пулы
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('zapret')}
-                className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] flex items-center gap-1"
-              >
-                <Zap className="w-3 h-3 text-amber-300" /> DPI-Direct
               </button>
               <button
                 type="button"

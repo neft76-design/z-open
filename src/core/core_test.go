@@ -173,52 +173,7 @@ func TestMultiPoolPolicyAndMultiProtocolURIs(t *testing.T) {
 	}
 }
 
-func TestDPIDirectOnlyPolicyValidation(t *testing.T) {
-	dr := DefaultDomainRouting()
-	dr.NormalizeDefaults()
-
-	pol := &PoolPolicy{
-		DPIDirectOnly: true,
-		DomainRouting: dr, // Expert rules referencing pool1 must remain intact and pass validation.
-		Zapret: &ZapretPolicyConfig{
-			Enabled:    true,
-			InstallDir: `C:\ProgramData\SNC-Client\zapret`,
-			Apps:       []string{`C:\Apps\Discord\Discord.exe`},
-		},
-	}
-	if err := pol.Validate(); err != nil {
-		t.Fatalf("valid DPIDirectOnly policy failed: %v", err)
-	}
-	if !pol.IsDPIDirectOnly() {
-		t.Fatalf("expected IsDPIDirectOnly() == true")
-	}
-	if pools := pol.AllVpnPools(); pools != nil {
-		t.Fatalf("expected AllVpnPools() == nil in DPIDirectOnly mode, got %d", len(pools))
-	}
-
-	disabled := &PoolPolicy{
-		DPIDirectOnly: true,
-		Zapret: &ZapretPolicyConfig{
-			Enabled:    false,
-			InstallDir: `C:\ProgramData\SNC-Client\zapret`,
-		},
-	}
-	if err := disabled.Validate(); err == nil {
-		t.Fatalf("expected error when zapret.enabled is false")
-	}
-
-	noDir := &PoolPolicy{
-		DPIDirectOnly: true,
-		Zapret: &ZapretPolicyConfig{
-			Enabled: true,
-		},
-	}
-	if err := noDir.Validate(); err == nil {
-		t.Fatalf("expected error when zapret.install_dir is empty")
-	}
-}
-
-func TestStrictVPNPoolHasNoDirectOrDPIDirectLeak(t *testing.T) {
+func TestStrictVPNPoolHasNoDirectLeak(t *testing.T) {
 	dr := DefaultDomainRouting()
 	dr.NormalizeDefaults()
 
@@ -236,7 +191,6 @@ func TestStrictVPNPoolHasNoDirectOrDPIDirectLeak(t *testing.T) {
 		UplinkInterface:   "Ethernet",
 		SystemWideDefault: true,
 		DirectApps:        []string{`C:\Apps\Yandex\browser.exe`},
-		ZapretActive:      true,
 		StrictVPN:         true,
 	}
 

@@ -43,15 +43,8 @@ const (
 
 // ControlRequest defines a local admin command sent over the Named Pipe IPC.
 type ControlRequest struct {
-	Cmd                string   `json:"cmd"`                            // status | stop-pool | start-pool | zapret-status | zapret-apply-strategy | zapret-toggle | zapret-probe-start | zapret-probe-status | zapret-probe-cancel
-	PoolID             string   `json:"pool_id,omitempty"`              // pool1, pool2, ...
-	StrategyID         string   `json:"strategy_id,omitempty"`          // Flowseal strategy ID
-	CustomArgs         string   `json:"custom_args,omitempty"`          // Optional custom winws.exe args
-	Enabled            *bool    `json:"enabled,omitempty"`              // Toggle DPI-Direct
-	ProbeMode          string   `json:"probe_mode,omitempty"`           // quick | deep | current
-	CheckFreeze16KB    bool     `json:"check_freeze_16kb,omitempty"`    // Enable 16-20 KB TCP freeze check
-	StopOnFirstPerfect bool     `json:"stop_on_first_perfect,omitempty"` // Stop early once a 100% strategy is found
-	TestURLs           []string `json:"test_urls,omitempty"`            // Custom probe URLs/domains
+	Cmd    string `json:"cmd"`               // status | stop-pool | start-pool
+	PoolID string `json:"pool_id,omitempty"` // pool1, pool2, ...
 }
 
 // PoolRuntimeStatus reports live state, liveness probe metrics, and counters for a single VPN pool.
@@ -95,72 +88,13 @@ type NetworkHealthStatus struct {
 	CheckedAt           string `json:"checked_at,omitempty"`
 }
 
-// ZapretRuntimeStatus reports live state of the parallel DPI-Direct (Flowseal/winws) contour.
-type ZapretRuntimeStatus struct {
-	Enabled        bool   `json:"enabled"`
-	Running        bool   `json:"running"`
-	WinwsPID       uint32 `json:"winws_pid"`
-	StrategyID     string `json:"strategy_id"`
-	StrategyName   string `json:"strategy_name"`
-	WinDivertState string `json:"windivert_state"`
-	PhysIfIndex    int    `json:"phys_if_index"`
-	DomainCount    int    `json:"domain_count"`
-	LastError      string `json:"last_error,omitempty"`
-}
-
-// ZapretTargetProbeResult summarizes TLS 1.2 / TLS 1.3 / 16-20 KB freeze checks for one URL.
-type ZapretTargetProbeResult struct {
-	Name       string `json:"name"`
-	URL        string `json:"url"`
-	TLS12OK    bool   `json:"tls12_ok"`
-	TLS13OK    bool   `json:"tls13_ok"`
-	Freeze16KB bool   `json:"freeze_16kb"`
-	LatencyMs  int    `json:"latency_ms"`
-	Status     string `json:"status"` // ok | partial | ssl | freeze | error
-	Detail     string `json:"detail,omitempty"`
-}
-
-// ZapretStrategyProbeResult summarizes benchmark results for a single Flowseal strategy.
-type ZapretStrategyProbeResult struct {
-	StrategyID     string                    `json:"strategy_id"`
-	StrategyName   string                    `json:"strategy_name"`
-	Summary        string                    `json:"summary"`
-	QuickTier      bool                      `json:"quick_tier"`
-	Score          int                       `json:"score"`
-	MaxScore       int                       `json:"max_score"`
-	PassedTargets  int                       `json:"passed_targets"`
-	TotalTargets   int                       `json:"total_targets"`
-	FreezeDetected bool                      `json:"freeze_detected"`
-	AvgLatencyMs   int                       `json:"avg_latency_ms"`
-	Verdict        string                    `json:"verdict"` // recommended | ok | partial | failed
-	Targets        []ZapretTargetProbeResult `json:"targets,omitempty"`
-	Error          string                    `json:"error,omitempty"`
-}
-
-// ZapretProbeStatus reports live progress and final ranked results of strategy auto-selection.
-type ZapretProbeStatus struct {
-	Running         bool                        `json:"running"`
-	Mode            string                      `json:"mode"` // quick | deep | current
-	Completed       int                         `json:"completed"`
-	Total           int                         `json:"total"`
-	CurrentStrategy string                      `json:"current_strategy,omitempty"`
-	RecommendedID   string                      `json:"recommended_id,omitempty"`
-	RecommendedName string                      `json:"recommended_name,omitempty"`
-	Results         []ZapretStrategyProbeResult `json:"results,omitempty"`
-	Error           string                      `json:"error,omitempty"`
-	FinishedAt      string                      `json:"finished_at,omitempty"`
-}
-
-// ControlResponse summarizes controller health, all VPN pools, Zapret DPI-Direct, and active WFP barriers.
+// ControlResponse summarizes controller health, all VPN pools, and active WFP barriers.
 type ControlResponse struct {
-	OK            bool                 `json:"ok"`
-	Error         string               `json:"error,omitempty"`
-	DPIDirectOnly bool                 `json:"dpi_direct_only,omitempty"`
-	Pools         []PoolRuntimeStatus  `json:"pools,omitempty"`
-	WFP           *wfp.BarrierStatus   `json:"wfp,omitempty"`
-	Zapret        *ZapretRuntimeStatus `json:"zapret,omitempty"`
-	ZapretProbe   *ZapretProbeStatus   `json:"zapret_probe,omitempty"`
-	Health        *NetworkHealthStatus `json:"health,omitempty"`
+	OK     bool                 `json:"ok"`
+	Error  string               `json:"error,omitempty"`
+	Pools  []PoolRuntimeStatus  `json:"pools,omitempty"`
+	WFP    *wfp.BarrierStatus   `json:"wfp,omitempty"`
+	Health *NetworkHealthStatus `json:"health,omitempty"`
 }
 
 // ServeControlPipe serves admin-only Named Pipe requests until ctx is canceled.

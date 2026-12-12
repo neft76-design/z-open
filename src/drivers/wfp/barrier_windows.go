@@ -43,17 +43,22 @@ type BarrierStatus struct {
 // Manager owns SNC's WFP provider, sublayer, static boot/persistent barriers,
 // and dynamic per-pool TUN-LUID permits. It never touches non-SNC filters.
 type Manager struct {
-	mu          sync.Mutex
-	poolEngines map[string]uintptr
-	poolLUIDs   map[string]uint64
-	dynApps     map[string]bool
+	mu                   sync.Mutex
+	poolEngines          map[string]uintptr
+	poolLUIDs            map[string]uint64
+	dynApps              map[string]bool
+	directDynEngine      uintptr
+	dynDirectPaths       map[string]string
+	dynDirectKillPermits map[string]bool
 }
 
 func NewManager() *Manager {
 	return &Manager{
-		poolEngines: make(map[string]uintptr),
-		poolLUIDs:   make(map[string]uint64),
-		dynApps:     make(map[string]bool),
+		poolEngines:          make(map[string]uintptr),
+		poolLUIDs:            make(map[string]uint64),
+		dynApps:              make(map[string]bool),
+		dynDirectPaths:       make(map[string]string),
+		dynDirectKillPermits: make(map[string]bool),
 	}
 }
 
@@ -217,7 +222,7 @@ func (m *Manager) ApplyStaticBarriers(pol *core.PoolPolicy) error {
 	}
 
 	// 6. Optional strict system-wide IPv4 kill-switch: block all non-LAN outbound IPv4 unless flowing through
-	// pool1 TUN (dynamic weight 5), transport VPN endpoints (weight 6), DHCP/Loopback/LAN (weight 4), or explicit DIRECT/DPI-Direct apps (weight 4).
+	// pool1 TUN (dynamic weight 5), transport VPN endpoints (weight 6), DHCP/Loopback/LAN (weight 4), or explicit DIRECT apps (weight 4).
 	if pol.SystemWideDefault && pol.SystemWideStrictKillSwitch {
 		if err := applyGlobalStrictKillSwitch(engine, pol, &keepAlive); err != nil {
 			return err
@@ -919,9 +924,14 @@ func (m *Manager) ActivateSystemWidePool1Permits(pol *core.PoolPolicy, tunLUID u
 		}
 	}
 
-	// 2. Block explicit DIRECT and DPI-Direct apps from touching pool1 TUN.
+	// 2. Block explicit DIRECT apps and dynamically discovered preset DIRECT helpers from touching pool1 TUN.
 	for _, appPath := range pol.EffectiveDirectApps() {
 		if err := addAppOnTun("sw-blk-dir", appPath, "SNC Block Direct App on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun, false); err != nil {
+			return err
+		}
+	}
+	for _, appPath := range m.dynDirectPaths {
+		if err := addAppOnTun("sw-dyn-dir-blk", appPath, "SNC Dynamic Direct App Block on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun, false); err != nil {
 			return err
 		}
 	}
@@ -1046,6 +1056,30 @@ func (m *Manager) AddDynamicAppToPool(pol *core.PoolPolicy, targetPoolID, appPat
 
 	appliedAny := false
 	if target == "direct" {
+		normPath := strings.ToLower(trimmed)
+		if m.dynDirectPaths == nil {
+			m.dynDirectPaths = make(map[string]string)
+		}
+		if m.dynDirectKillPermits == nil {
+			m.dynDirectKillPermits = make(map[string]bool)
+		}
+		m.dynDirectPaths[normPath] = trimmed
+		// Install persistent-for-service-lifetime Connect V4 Kill-Switch permit in a dedicated
+		// dynamic session so it never disappears when pool1 TUN restarts on sleep/resume.
+		if pol.SystemWideStrictKillSwitch && !m.dynDirectKillPermits[normPath] {
+			if m.directDynEngine == 0 {
+				eng, err := openDynamicEngine()
+				if err != nil {
+					return err
+				}
+				m.directDynEngine = eng
+			}
+			if err := addDynamicDirectAppPermitOnConnectV4(m.directDynEngine, trimmed); err != nil {
+				return err
+			}
+			m.dynDirectKillPermits[normPath] = true
+			appliedAny = true
+		}
 		if pol.SystemWideDefault {
 			applied, err := addOnPoolEngine("pool1", "sw-dyn-dir", "SNC Dynamic Direct App Block on Pool1 TUN", FWP_ACTION_BLOCK, weightPool2Tun)
 			if err != nil {
@@ -1053,11 +1087,6 @@ func (m *Manager) AddDynamicAppToPool(pol *core.PoolPolicy, targetPoolID, appPat
 			}
 			if applied {
 				appliedAny = true
-				if pol.SystemWideStrictKillSwitch {
-					if err := addDynamicDirectAppPermitOnConnectV4(m.poolEngines["pool1"], trimmed); err != nil {
-						return err
-					}
-				}
 			}
 		}
 	} else {
@@ -1121,6 +1150,21 @@ func (m *Manager) RevokeTunnelPermits() error {
 	}
 	m.dynApps = make(map[string]bool)
 	return firstErr
+}
+
+// CloseDynamicDirectSession closes the service-lifetime dynamic session holding Kill-Switch
+// Connect V4 permits for dynamically matched Russian White List executables/helpers.
+func (m *Manager) CloseDynamicDirectSession() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	eng := m.directDynEngine
+	m.directDynEngine = 0
+	m.dynDirectPaths = make(map[string]string)
+	m.dynDirectKillPermits = make(map[string]bool)
+	if eng == 0 {
+		return nil
+	}
+	return fwpmEngineClose(eng)
 }
 
 // VerifyBarriers reads back SNC-owned provider, sublayer, and filter counts from BFE.
@@ -1206,6 +1250,13 @@ func (m *Manager) ClearAll() error {
 		}
 		delete(m.poolEngines, id)
 	}
+	if m.directDynEngine != 0 {
+		_ = fwpmEngineClose(m.directDynEngine)
+		m.directDynEngine = 0
+	}
+	m.dynDirectPaths = make(map[string]string)
+	m.dynDirectKillPermits = make(map[string]bool)
+	m.dynApps = make(map[string]bool)
 	return nil
 }
 

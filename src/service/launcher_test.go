@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/vital/snc/core"
@@ -355,5 +356,81 @@ func TestSharedStatePublisher_MultiPool(t *testing.T) {
 	aggAfter := readShmConfig(pub.live.view)
 	if aggAfter.ExtraTunIf[0] != 0 || aggAfter.ExtraXrayPID[0] != 0 || aggAfter.ExtraTunIP1 != 0 || aggAfter.TunIfIndex != 16 {
 		t.Fatalf("ClearPoolState(1) did not clean slot 1 from aggregate: %+v", aggAfter)
+	}
+}
+
+func TestLaunchWithShield_DNSTimeoutDoesNotHang(t *testing.T) {
+	dllPath := `C:\android\globalnet\artifacts\snc-build\snc-env-guard.dll`
+	probePath := `C:\android\globalnet\artifacts\snc-build\snc-probe.exe`
+	if _, err := os.Stat(dllPath); err != nil {
+		t.Skipf("shield DLL missing: %v", err)
+	}
+	if _, err := os.Stat(probePath); err != nil {
+		t.Skipf("probe binary missing: %v", err)
+	}
+
+	tun := core.DefaultTunConfig()
+	tun.AddressCIDR = "127.0.0.1/32"
+	tun.GatewayIP = "127.0.0.1"
+	pol := &core.PoolPolicy{
+		Tun:              tun,
+		Pool1Apps:        []string{probePath},
+		XrayExePath:      `C:\Windows\System32\cmd.exe`,
+		VpnServerIPs:     []string{"203.0.113.10"},
+		VpnServerPort:    443,
+		BlockIPv6ForPool: true,
+	}
+
+	outFile := filepath.Join(t.TempDir(), "dns-timeout.json")
+	type res struct {
+		rc  int
+		err error
+	}
+	done := make(chan res, 1)
+	start := time.Now()
+	go func() {
+		rc, err := LaunchWithShield(
+			probePath,
+			[]string{
+				"--host=nonexistent.invalid",
+				"--skip-http",
+				"--test-getaddrinfoex",
+				"--out-file=" + outFile,
+			},
+			dllPath,
+			"POOL1",
+			pol,
+			1, // Software Loopback: DNS packets to 1.1.1.1/8.8.8.8 cannot be answered -> tests bounded timeout
+			uint32(os.Getpid()),
+			true,
+		)
+		done <- res{rc: rc, err: err}
+	}()
+
+	select {
+	case r := <-done:
+		if r.err != nil || r.rc != 0 {
+			t.Fatalf("LaunchWithShield DNS timeout probe failed: rc=%d err=%v", r.rc, r.err)
+		}
+		if elapsed := time.Since(start); elapsed > 8*time.Second {
+			t.Fatalf("DNS timeout probe took too long: %v (want <= 8s)", elapsed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("DNS probe hung >10s (recv timeout regression)")
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read dns-timeout report: %v", err)
+	}
+	var rep struct {
+		GetAddrInfoExOk  bool   `json:"getaddrinfoex_ok"`
+		GetAddrInfoExErr string `json:"getaddrinfoex_error"`
+	}
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatalf("parse dns-timeout report: %v", err)
+	}
+	if rep.GetAddrInfoExOk {
+		t.Fatalf("expected unreachable loopback TUN DNS query to fail cleanly, got ok=true")
 	}
 }

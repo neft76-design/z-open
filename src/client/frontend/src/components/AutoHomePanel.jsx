@@ -15,12 +15,10 @@ export default function AutoHomePanel({
   const [keyInput, setKeyInput] = useState('')
   const [preview, setPreview] = useState(null)
 
-  const vpnEnabled = state?.vpn_enabled ?? true
   const pool1 = (state?.pools || [])[0] || null
   const activeServerId = pool1?.server_id || ''
   const servers = state?.servers || []
   const subscriptions = state?.subscriptions || []
-  const zapret = state?.zapret || {}
   const isRunning = !!state?.service_running
 
   useEffect(() => {
@@ -63,32 +61,6 @@ export default function AutoHomePanel({
     })
   }
 
-  const handleToggleVPN = () => {
-    const next = !vpnEnabled
-    runAction('Переключение VPN...', () => api.setVPNEnabled(next)).then((res) => {
-      if (res) {
-        notify(
-          next
-            ? 'VPN-туннель включён (примените изменения или активируйте щит)'
-            : 'VPN-туннель выключен — можно запускать DPI-Direct без VPN',
-        )
-      }
-    })
-  }
-
-  const handleToggleDPI = () => {
-    if (!zapret.installed) {
-      setTab('zapret')
-      return
-    }
-    const next = !zapret.enabled
-    runAction('Переключение DPI-Direct...', () => api.setZapretEnabled(next)).then((res) => {
-      if (res) {
-        notify(next ? 'DPI-Direct включён' : 'DPI-Direct выключен')
-      }
-    })
-  }
-
   return (
     <div className="space-y-5 max-w-4xl">
       <div>
@@ -97,85 +69,32 @@ export default function AutoHomePanel({
           Быстрое подключение (Авто-режим)
         </h2>
         <p className="text-xs text-slate-400 mt-0.5">
-          Вставьте VPN-ключ или ссылку подписки — маршрутизация, Белый список РФ и защита от утечек настроены автоматически.
+          Вставьте VPN-ключ или ссылку подписки — ядерный VPN, Белый список РФ и защита от утечек настроены автоматически.
         </p>
       </div>
 
-      {/* Mode Switch Cards: VPN & DPI-Direct */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-        <div className={`glass-card rounded-2xl p-4 border flex items-center justify-between gap-3 transition ${
-          vpnEnabled ? 'border-cyan-400/40' : 'border-slate-800 opacity-85'
-        }`}>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className={`w-4 h-4 shrink-0 ${vpnEnabled ? 'text-cyan-300' : 'text-slate-500'}`} />
-              <span className="font-semibold text-sm text-white">VPN-туннель</span>
-            </div>
-            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-              {vpnEnabled
-                ? pool1?.server_name
-                  ? `Узел: ${pool1.server_name}`
-                  : 'Вставьте ключ или подписку ниже'
-                : 'Отключён (доступен автономный DPI-Direct)'}
-            </div>
+      {/* Active Kernel VPN Status Card */}
+      <div className="glass-card rounded-2xl p-4 border border-cyan-400/40 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 shrink-0 text-cyan-300" />
+            <span className="font-semibold text-sm text-white">Ядерный VPN-туннель (WFP + Wintun)</span>
           </div>
-          <button
-            type="button"
-            disabled={!!busyAction}
-            onClick={handleToggleVPN}
-            className={`px-3 py-1.5 rounded-xl text-xs font-mono font-semibold border shrink-0 transition ${
-              vpnEnabled
-                ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-100 hover:bg-cyan-500/30'
-                : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
-            }`}
-          >
-            {vpnEnabled ? 'ВКЛ' : 'ВЫКЛ'}
-          </button>
-        </div>
-
-        <div className={`glass-card rounded-2xl p-4 border flex items-center justify-between gap-3 transition ${
-          zapret.installed && zapret.enabled ? 'border-amber-400/40' : 'border-slate-800 opacity-90'
-        }`}>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <Zap className={`w-4 h-4 shrink-0 ${zapret.enabled ? 'text-amber-300' : 'text-slate-500'}`} />
-              <span className="font-semibold text-sm text-white">DPI-Direct (Zapret)</span>
-            </div>
-            <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-              {!zapret.installed
-                ? 'Компонент не скачан — открыть вкладку DPI-Direct'
-                : zapret.enabled
-                  ? vpnEnabled
-                    ? 'Работает параллельно с VPN'
-                    : 'Готов к запуску отдельно без VPN'
-                  : 'Выключен (можно запускать отдельно или с VPN)'}
-            </div>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              disabled={!!busyAction}
-              onClick={handleToggleDPI}
-              className={`px-3 py-1.5 rounded-xl text-xs font-mono font-semibold border transition flex items-center gap-1 ${
-                !zapret.installed
-                  ? 'bg-amber-500/20 border-amber-400/45 text-amber-200 hover:bg-amber-500/30'
-                  : zapret.enabled
-                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-100 hover:bg-amber-500/30'
-                    : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
-              }`}
-            >
-              {!zapret.installed ? (
-                <>
-                  Настроить <ArrowRight className="w-3.5 h-3.5" />
-                </>
-              ) : zapret.enabled ? (
-                'ВКЛ'
-              ) : (
-                'ВЫКЛ'
-              )}
-            </button>
+          <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+            {pool1?.server_name
+              ? `Узел: ${pool1.server_name}`
+              : 'Вставьте ключ или ссылку подписки ниже'}
           </div>
         </div>
+        <span className={`px-3 py-1.5 rounded-xl text-xs font-mono font-semibold border shrink-0 ${
+          isRunning
+            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100'
+            : pool1?.server_id
+              ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-100'
+              : 'bg-slate-800 border-slate-700 text-slate-300'
+        }`}>
+          {isRunning ? 'АКТИВЕН' : pool1?.server_id ? 'ГОТОВ' : 'НЕТ КЛЮЧА'}
+        </span>
       </div>
 
       {/* Key / Subscription Import Box */}

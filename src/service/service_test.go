@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,30 +39,6 @@ func TestSncLiveConfigLayout(t *testing.T) {
 	}
 	if got := unsafe.Offsetof(cfg.PhysIfIndex); got != 64 {
 		t.Fatalf("offsetof(PhysIfIndex) = %d, want 64", got)
-	}
-}
-
-func TestLoadMultiPoolInputs_DPIDirectOnly(t *testing.T) {
-	polPath := filepath.Join(t.TempDir(), "policy.json")
-	raw := `{
-  "dpi_direct_only": true,
-  "zapret": {
-    "enabled": true,
-    "install_dir": "C:\\ProgramData\\SNC-Client\\zapret"
-  }
-}`
-	if err := os.WriteFile(polPath, []byte(raw), 0600); err != nil {
-		t.Fatalf("write policy: %v", err)
-	}
-	pol, outbounds, err := loadMultiPoolInputs(polPath, "", "", false)
-	if err != nil {
-		t.Fatalf("loadMultiPoolInputs failed for DPIDirectOnly without DPAPI file: %v", err)
-	}
-	if !pol.IsDPIDirectOnly() {
-		t.Fatalf("expected IsDPIDirectOnly() == true")
-	}
-	if len(outbounds) != 0 {
-		t.Fatalf("expected 0 outbounds, got %d", len(outbounds))
 	}
 }
 
@@ -148,6 +125,7 @@ func TestReadPESizeOfImage(t *testing.T) {
 	buf[peOff+1] = 'E'
 	buf[peOff+2] = 0
 	buf[peOff+3] = 0
+	binary.LittleEndian.PutUint32(buf[peOff+8:peOff+12], 0x6B190861)
 	binary.LittleEndian.PutUint16(buf[peOff+24:peOff+26], 0x20B)
 	binary.LittleEndian.PutUint32(buf[peOff+24+56:peOff+24+60], 114688)
 	if err := os.WriteFile(validPE, buf, 0600); err != nil {
@@ -156,6 +134,18 @@ func TestReadPESizeOfImage(t *testing.T) {
 	soi, ok := readPESizeOfImage(validPE)
 	if !ok || soi != 114688 {
 		t.Fatalf("readPESizeOfImage(validPE) = (%d, %v), want (114688, true)", soi, ok)
+	}
+	stamp, soi2, ok2 := readPEStampAndSize(validPE)
+	if !ok2 || stamp != 0x6B190861 || soi2 != 114688 {
+		t.Fatalf("readPEStampAndSize(validPE) = (0x%x, %d, %v), want (0x6B190861, 114688, true)", stamp, soi2, ok2)
+	}
+
+	// Same SizeOfImage (114688), different TimeDateStamp must be distinguishable.
+	olderBuf := append([]byte(nil), buf...)
+	binary.LittleEndian.PutUint32(olderBuf[peOff+8:peOff+12], 0x6B165F7A)
+	oldStamp, oldSOI, oldOK := parsePEHeaderStampAndSize(olderBuf)
+	if !oldOK || oldSOI != soi2 || oldStamp == stamp || oldStamp != 0x6B165F7A {
+		t.Fatalf("expected different TimeDateStamp for identical SizeOfImage: got (0x%x, %d, %v)", oldStamp, oldSOI, oldOK)
 	}
 
 	badPE := filepath.Join(dir, "bad.dll")
@@ -212,5 +202,78 @@ func TestShouldLogEngineLine(t *testing.T) {
 		if !shouldLogEngineLine(ln) {
 			t.Errorf("expected important engine log line to be kept: %q", ln)
 		}
+	}
+}
+
+func TestSetPhysicalUplinkPropagatesToModePool2PidRegions(t *testing.T) {
+	pub, err := NewSharedStatePublisher()
+	if err != nil {
+		t.Fatalf("NewSharedStatePublisher: %v", err)
+	}
+	pub.useLocal = true
+	defer pub.Close()
+
+	pol := &core.PoolPolicy{
+		VpnServerIPs: []string{"203.0.113.10"},
+	}
+	if err := pub.PublishPoolState(0, "10.240.0.2", 42, 1234, pol); err != nil {
+		t.Fatalf("PublishPoolState: %v", err)
+	}
+	pub.SetPhysicalUplink(7)
+
+	const directPID uint32 = 90001
+	const pool1PID uint32 = 90002
+	if err := pub.PublishPidPoolConfig(directPID, shmModePool2, 0); err != nil {
+		t.Fatalf("PublishPidPoolConfig(directPID): %v", err)
+	}
+	if err := pub.PublishPidPoolConfig(pool1PID, shmModePool1, 0); err != nil {
+		t.Fatalf("PublishPidPoolConfig(pool1PID): %v", err)
+	}
+
+	gotDirectInitial := readShmConfig(pub.pidRegions[directPID].view)
+	if gotDirectInitial.PhysIfIndex != 7 || gotDirectInitial.Mode != shmModePool2 {
+		t.Fatalf("unexpected initial direct PID config: %+v", gotDirectInitial)
+	}
+
+	// Simulate Windows sleep/resume changing physical NIC ifIndex from 7 to 19.
+	pub.SetPhysicalUplink(19)
+
+	gotDirectAfter := readShmConfig(pub.pidRegions[directPID].view)
+	if gotDirectAfter.PhysIfIndex != 19 || gotDirectAfter.Mode != shmModePool2 {
+		t.Fatalf("expected PhysIfIndex=19 propagated to MODE_POOL2 PID region, got %+v", gotDirectAfter)
+	}
+	gotPool1After := readShmConfig(pub.pidRegions[pool1PID].view)
+	if gotPool1After.Mode != shmModePool1 || gotPool1After.PhysIfIndex == 19 {
+		t.Fatalf("expected MODE_POOL1 PID region untouched by SetPhysicalUplink, got %+v", gotPool1After)
+	}
+}
+
+func TestAllocatePoolRelayPorts(t *testing.T) {
+	// Single pool: no loopback relay port should be allocated or opened.
+	if got := allocatePoolRelayPorts([]core.VpnPoolSpec{{ID: "pool1"}}); got != nil {
+		t.Fatalf("expected nil relay ports for single pool, got %+v", got)
+	}
+
+	// Occupy preferred port 10811 if it is currently free on this host to force fallback too.
+	if busy, err := net.Listen("tcp4", "127.0.0.1:10811"); err == nil {
+		defer busy.Close()
+	}
+
+	ports := allocatePoolRelayPorts([]core.VpnPoolSpec{
+		{ID: "pool1"},
+		{ID: "pool2"},
+	})
+	if len(ports) != 2 {
+		t.Fatalf("expected 2 relay ports for 2 pools, got %+v", ports)
+	}
+	if ports["pool1"] == 0 || ports["pool2"] == 0 || ports["pool1"] == ports["pool2"] {
+		t.Fatalf("expected distinct non-zero relay ports, got %+v", ports)
+	}
+	for id, port := range ports {
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Fatalf("allocated port %d for %s is not bindable: %v", port, id, err)
+		}
+		_ = ln.Close()
 	}
 }

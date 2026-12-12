@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,19 +15,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
 
 	wailsrt "github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
-
-	"github.com/vital/snc/core"
 )
 
 const (
 	AppName              = "Z Open"
-	AppVersion           = "1.0.2"
+	AppVersion           = "1.0.3"
 	AppAuthor            = "Vivaldi"
 	AppRepoOwner         = "neft76-design"
 	AppRepoName          = "z-open"
@@ -99,29 +100,9 @@ func (a *NexusApp) storeAppUpdate(info AppUpdateInfo) {
 	a.appUpdMu.Unlock()
 }
 
-// GetAboutInfo returns product metadata, author credit, all modules (including live DPI-Direct version/author),
+// GetAboutInfo returns product metadata, author credit, all bundled modules,
 // and the latest known Z Open update status.
 func (a *NexusApp) GetAboutInfo() AboutInfo {
-	zMeta, zInstalled := a.readZapretMeta()
-	zVer := "Не установлен (докачивается)"
-	zStatus := "not_installed"
-	zComp := "winws2.exe / winws.exe + WinDivert64.sys"
-	if zInstalled {
-		if exePath, _, ok := core.ResolveWinwsBinary(a.zapretDir()); ok {
-			zComp = filepath.Base(exePath) + " + WinDivert64.sys"
-		}
-		if strings.TrimSpace(zMeta.Version) != "" {
-			v := strings.TrimSpace(zMeta.Version)
-			if !strings.HasPrefix(strings.ToLower(v), "v") {
-				v = "v" + v
-			}
-			zVer = v
-		} else {
-			zVer = "Установлен"
-		}
-		zStatus = "installed"
-	}
-
 	modules := []ModuleInfo{
 		{
 			Name:        "Z Open Desktop UI",
@@ -129,7 +110,7 @@ func (a *NexusApp) GetAboutInfo() AboutInfo {
 			Version:     "v" + AppVersion,
 			Author:      AppAuthor,
 			License:     "Proprietary / Private",
-			Description: "Интерфейс управления пулами, правилами доменов, подписками, DPI-Direct и автообновлением (Wails v2 + React 18)",
+			Description: "Интерфейс управления пулами, правилами доменов, подписками, Белым списком РФ и автообновлением (Wails v2 + React 18)",
 			Status:      "bundled",
 			URL:         AppRepoURL,
 		},
@@ -183,16 +164,6 @@ func (a *NexusApp) GetAboutInfo() AboutInfo {
 			Status:      "bundled",
 			URL:         "https://github.com/TsudaKageyu/minhook",
 		},
-		{
-			Name:        "DPI-Direct (Zapret / Flowseal)",
-			Component:   zComp,
-			Version:     zVer,
-			Author:      "Flowseal (zapret-discord-youtube), bol-van (zapret), basil00 (WinDivert)",
-			License:     "MIT / LGPL-3.0",
-			Description: "Параллельный контур обхода DPI (YouTube, Discord + UDP-голос) с автоподбором стратегий, докачиваемый с GitHub",
-			Status:      zStatus,
-			URL:         "https://github.com/Flowseal/zapret-discord-youtube",
-		},
 	}
 
 	return AboutInfo{
@@ -204,6 +175,95 @@ func (a *NexusApp) GetAboutInfo() AboutInfo {
 		Modules:  modules,
 		Update:   a.getAppUpdateSnapshot(),
 	}
+}
+
+type ghReleaseAsset struct {
+	Name               string `json:"name"`
+	Size               int64  `json:"size"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+type ghLatestRelease struct {
+	TagName     string           `json:"tag_name"`
+	Name        string           `json:"name"`
+	HTMLURL     string           `json:"html_url"`
+	PublishedAt string           `json:"published_at"`
+	Body        string           `json:"body"`
+	ZipballURL  string           `json:"zipball_url"`
+	Assets      []ghReleaseAsset `json:"assets"`
+}
+
+func downloadFileWithSHA256(rawURL, dstPath string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Z-Open/"+AppVersion)
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	f, err := os.Create(dstPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 128*1024*1024)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// isNewerSemver compares release tags such as "1.10.5" vs "v1.10.4" (returns true if latest > current).
+func isNewerSemver(latest, current string) bool {
+	l := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(latest), "v"))
+	c := strings.TrimSpace(strings.TrimPrefix(strings.ToLower(current), "v"))
+	if l == "" || l == c {
+		return false
+	}
+	if c == "" {
+		return true
+	}
+	lp := strings.Split(l, ".")
+	cp := strings.Split(c, ".")
+	maxLen := len(lp)
+	if len(cp) > maxLen {
+		maxLen = len(cp)
+	}
+	for i := 0; i < maxLen; i++ {
+		var lv, cv int
+		if i < len(lp) {
+			lv = parseLeadingInt(lp[i])
+		}
+		if i < len(cp) {
+			cv = parseLeadingInt(cp[i])
+		}
+		if lv != cv {
+			return lv > cv
+		}
+	}
+	return l != c
+}
+
+func parseLeadingInt(s string) int {
+	var digits strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			digits.WriteRune(r)
+		} else {
+			break
+		}
+	}
+	n, _ := strconv.Atoi(digits.String())
+	return n
 }
 
 // CheckAppUpdate checks GitHub Releases for neft76-design/z-open to detect new versions of Z Open.

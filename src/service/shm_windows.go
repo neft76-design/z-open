@@ -79,10 +79,25 @@ type SharedStatePublisher struct {
 	poolRegions [core.MaxVpnPools]*shmRegion
 	poolConfigs [core.MaxVpnPools]SncLiveConfig
 	pidRegions  map[uint32]*shmRegion
+	pidModes    map[uint32]uint32
 	generation  uint32
 	physIfIndex uint32
 	currentLive SncLiveConfig
 	useLocal    bool
+}
+
+func (p *SharedStatePublisher) syncModePool2PidRegionsLocked() {
+	for pid, reg := range p.pidRegions {
+		if p.pidModes[pid] != shmModePool2 || reg == nil {
+			continue
+		}
+		cfg := p.currentLive
+		cfg.Magic = sncShmMagic
+		cfg.Version = sncShmVersion
+		cfg.Mode = shmModePool2
+		cfg.PhysIfIndex = p.physIfIndex
+		writeShmConfig(reg.view, cfg)
+	}
 }
 
 // SetPhysicalUplink records the active physical IPv4 interface index so MODE_POOL2 (DIRECT) apps
@@ -91,12 +106,13 @@ func (p *SharedStatePublisher) SetPhysicalUplink(ifIndex uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.physIfIndex = ifIndex
+	p.generation++
+	p.currentLive.PhysIfIndex = ifIndex
+	p.currentLive.Generation = p.generation
 	if p.live != nil {
-		p.generation++
-		p.currentLive.PhysIfIndex = ifIndex
-		p.currentLive.Generation = p.generation
 		writeShmConfig(p.live.view, p.currentLive)
 	}
+	p.syncModePool2PidRegionsLocked()
 }
 
 func NewSharedStatePublisher() (*SharedStatePublisher, error) {
@@ -113,6 +129,7 @@ func NewSharedStatePublisher() (*SharedStatePublisher, error) {
 		sa:         sa,
 		sd:         sd,
 		pidRegions: make(map[uint32]*shmRegion),
+		pidModes:   make(map[uint32]uint32),
 	}, nil
 }
 
@@ -232,9 +249,10 @@ func (p *SharedStatePublisher) rebuildAggregateLocked(pol *core.PoolPolicy) erro
 			return err
 		}
 		p.live = reg
-		return nil
+	} else {
+		writeShmConfig(p.live.view, agg)
 	}
-	writeShmConfig(p.live.view, agg)
+	p.syncModePool2PidRegionsLocked()
 	return nil
 }
 
@@ -274,6 +292,10 @@ func (p *SharedStatePublisher) PublishPidPoolConfig(pid uint32, mode uint32, poo
 		cfg.PhysIfIndex = p.physIfIndex
 	}
 
+	if p.pidModes == nil {
+		p.pidModes = make(map[uint32]uint32)
+	}
+	p.pidModes[pid] = mode
 	if existing, ok := p.pidRegions[pid]; ok {
 		writeShmConfig(existing.view, cfg)
 		return nil
@@ -290,6 +312,7 @@ func (p *SharedStatePublisher) PublishPidPoolConfig(pid uint32, mode uint32, poo
 func (p *SharedStatePublisher) RemovePidConfig(pid uint32) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	delete(p.pidModes, pid)
 	if reg, ok := p.pidRegions[pid]; ok {
 		writeShmConfig(reg.view, SncLiveConfig{})
 		closeShmRegion(reg)
@@ -308,6 +331,7 @@ func (p *SharedStatePublisher) ClearLiveState() {
 		writeShmConfig(reg.view, zero)
 		closeShmRegion(reg)
 		delete(p.pidRegions, pid)
+		delete(p.pidModes, pid)
 	}
 	p.generation++
 	for i := range p.poolRegions {
@@ -329,6 +353,7 @@ func (p *SharedStatePublisher) Close() {
 	for pid, reg := range p.pidRegions {
 		closeShmRegion(reg)
 		delete(p.pidRegions, pid)
+		delete(p.pidModes, pid)
 	}
 	for i := range p.poolRegions {
 		if p.poolRegions[i] != nil {

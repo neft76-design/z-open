@@ -9,29 +9,17 @@ export default function SidebarShieldControl({
   onReapply,
 }) {
   const isRunning = !!state?.service_running
-  const isDPIOnly = !!state?.dpi_direct_only_active
-  const vpnEnabled = state?.vpn_enabled ?? true
   const hasBoundPool = (state?.pools || []).some((p) => !!p.server_id)
-  const dpiReadyAndOn = !!state?.zapret?.installed && !!state?.zapret?.enabled
   const pendingApply = !!state?.pending_apply && isRunning
 
-  const willRunVPN = vpnEnabled && hasBoundPool
-  const canActivate = willRunVPN || dpiReadyAndOn
+  const canActivate = hasBoundPool
   const isBusy = !!busyAction
 
   const modeBadge = isRunning
-    ? isDPIOnly
-      ? 'Только DPI-Direct'
-      : state?.zapret?.enabled && state?.zapret?.running
-        ? 'VPN + DPI-Direct'
-        : 'VPN-щит'
-    : willRunVPN && dpiReadyAndOn
-      ? 'Режим: VPN + DPI-Direct'
-      : willRunVPN
-        ? 'Режим: VPN-щит'
-        : dpiReadyAndOn
-          ? 'Режим: Только DPI-Direct'
-          : 'Нужен ключ или DPI-Direct'
+    ? 'Ядерный VPN-щит'
+    : canActivate
+      ? 'Режим: VPN-щит'
+      : 'Добавьте VPN-ключ'
 
   const handleClick = () => {
     if (isBusy) return
@@ -53,7 +41,7 @@ export default function SidebarShieldControl({
             ? 'Нажмите, чтобы отключить защиту и вернуть штатную сеть Windows'
             : canActivate
               ? 'Нажмите, чтобы активировать защиту'
-              : 'Сначала добавьте VPN-ключ или включите DPI-Direct'
+              : 'Сначала добавьте VPN-ключ или подписку'
         }
         className={`group relative w-full rounded-2xl p-3.5 border text-left overflow-hidden transition-all duration-300 active:scale-[0.985] ${
           isBusy
@@ -158,12 +146,12 @@ export default function SidebarShieldControl({
               ) : canActivate ? (
                 <span className="text-cyan-300/85 group-hover:text-cyan-200">Нажмите для активации</span>
               ) : (
-                <span className="text-slate-500">Добавьте ключ или DPI-Direct</span>
+                <span className="text-slate-500">Добавьте VPN-ключ</span>
               )}
             </div>
 
             <div className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-950/75 border border-slate-800/90 text-slate-300 max-w-full truncate">
-              <Zap className={`w-2.5 h-2.5 shrink-0 ${isRunning ? 'text-emerald-400' : dpiReadyAndOn ? 'text-amber-300' : 'text-cyan-300'}`} />
+              <Zap className={`w-2.5 h-2.5 shrink-0 ${isRunning ? 'text-emerald-400' : 'text-cyan-300'}`} />
               <span className="truncate">{modeBadge}</span>
             </div>
           </div>

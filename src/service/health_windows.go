@@ -185,7 +185,7 @@ func (m *NetworkHealthMonitor) checkOnce(ctx context.Context) {
 	}
 
 	bypassOK := true
-	if m.pol != nil && m.pol.SystemWideDefault && !m.pol.IsDPIDirectOnly() {
+	if m.pol != nil && m.pol.SystemWideDefault {
 		if uplinkOnline {
 			bypassOK = xray.HasBypassHostRoutes(up, m.allVpnIPs)
 		} else {

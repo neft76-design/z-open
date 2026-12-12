@@ -10,7 +10,6 @@ import { api } from './bridge'
 import Sparkline from './components/Sparkline'
 import ManualServerModal from './components/ManualServerModal'
 import CreatePoolModal from './components/CreatePoolModal'
-import ZapretPanel from './components/ZapretPanel'
 import AboutPanel from './components/AboutPanel'
 import SidebarShieldControl from './components/SidebarShieldControl'
 import AutoHomePanel from './components/AutoHomePanel'
@@ -253,7 +252,6 @@ export default function App() {
   const appPoolMap = useMemo(() => {
     const m = {}
     for (const a of state?.direct_apps || []) m[a.toLowerCase()] = 'direct'
-    for (const a of state?.zapret?.apps || []) m[a.toLowerCase()] = 'dpi-direct'
     for (const p of state?.pools || []) {
       for (const a of p.apps || []) m[a.toLowerCase()] = p.id
     }
@@ -266,7 +264,6 @@ export default function App() {
       for (const a of p.apps || []) out.push({ name: basename(a), exe_path: a, pool: p.id, category: 'assigned' })
     }
     for (const a of state?.direct_apps || []) out.push({ name: basename(a), exe_path: a, pool: 'direct', category: 'assigned' })
-    for (const a of state?.zapret?.apps || []) out.push({ name: basename(a), exe_path: a, pool: 'dpi-direct', category: 'assigned' })
     return out
   }, [state])
 
@@ -291,7 +288,6 @@ export default function App() {
   const wfp = state?.wfp || {}
   const uiMode = state?.ui_mode || 'auto'
   const isAuto = uiMode === 'auto'
-  const vpnEnabled = state?.vpn_enabled ?? true
   const shieldActive = !!state?.service_running || (wfp.boottime_filters || 0) > 0 || (wfp.persistent_filters || 0) > 0
   const hasPools = (state?.pools || []).length > 0
   const sysWide = state?.system_wide_default ?? true
@@ -301,7 +297,7 @@ export default function App() {
     if (nextMode === uiMode) return
     runAction('Переключение режима...', () => api.setUIMode(nextMode)).then(() => {
       if (nextMode === 'auto') {
-        if (!['auto', 'monitor', 'zapret', 'about'].includes(tab)) setTab('auto')
+        if (!['auto', 'monitor', 'about'].includes(tab)) setTab('auto')
         notify('Включён режим «Авто» (настройки сохранены под капотом)')
       } else {
         if (tab === 'auto') setTab('pools')
@@ -313,13 +309,7 @@ export default function App() {
   const handleActivateShield = () => {
     runAction('Активация защиты...', () => api.applyAndStart()).then((res) => {
       if (!res) return
-      if (res.dpi_direct_only_active) {
-        notify('Защита активна: запущен автономный DPI-Direct (без VPN)')
-      } else if (res.zapret?.running) {
-        notify('Защита активна: VPN-пулы + DPI-Direct запущены')
-      } else {
-        notify('Защита активна: политика WFP применена, VPN-пулы запущены')
-      }
+      notify('Защита активна: политика WFP применена, VPN-пулы запущены')
     })
   }
 
@@ -337,15 +327,13 @@ export default function App() {
 
   const navItems = isAuto
     ? [
-        { id: 'auto', label: 'Подключение', icon: KeyRound, count: vpnEnabled ? (state?.servers?.length || undefined) : 'OFF' },
+        { id: 'auto', label: 'Подключение', icon: KeyRound, count: state?.servers?.length || undefined },
         { id: 'monitor', label: 'Сетевой монитор', icon: Activity, count: activeMonitorBadge },
-        { id: 'zapret', label: 'DPI-Direct', icon: Zap, count: state?.zapret?.update?.update_available ? 'UPD' : state?.zapret?.enabled ? 'ON' : undefined },
         { id: 'about', label: 'О программе', icon: Info, count: state?.app_update?.update_available ? 'UPD' : undefined },
       ]
     : [
-        { id: 'pools', label: 'Пулы и щит', icon: Layers, count: vpnEnabled ? state?.pools?.length : 'OFF' },
+        { id: 'pools', label: 'Пулы и щит', icon: Layers, count: state?.pools?.length },
         { id: 'monitor', label: 'Сетевой монитор', icon: Activity, count: activeMonitorBadge },
-        { id: 'zapret', label: 'DPI-Direct (Zapret)', icon: Zap, count: state?.zapret?.update?.update_available ? 'UPD' : state?.zapret?.enabled ? 'ON' : (state?.zapret?.domains?.length || 0) },
         { id: 'servers', label: 'Серверы и протоколы', icon: Server, count: state?.servers?.length },
         { id: 'apps', label: 'Приложения в пулах', icon: AppWindow, count: assignedRows.length },
         { id: 'domains', label: 'Домены и сайты', icon: Globe, count: (state?.domain_routing?.groups?.length || 0) + (state?.domain_routing?.zone_rules?.length || 0) + (state?.domain_routing?.site_rules?.length || 0) },
@@ -372,7 +360,7 @@ export default function App() {
                 Z OPEN
               </span>
               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-slate-900/90 border border-slate-700 text-slate-300">
-                v{state?.app_version || '1.0.2'}
+                v{state?.app_version || '1.0.3'}
               </span>
               <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${
                 state?.service_running
@@ -380,11 +368,7 @@ export default function App() {
                   : 'bg-slate-900/90 border-slate-700 text-slate-400'
               }`}>
                 <span className={`w-1.5 h-1.5 rounded-full ${state?.service_running ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}`} />
-                {state?.service_running
-                  ? state?.dpi_direct_only_active
-                    ? 'ЗАЩИТА АКТИВНА · DPI-DIRECT'
-                    : 'ЗАЩИТА АКТИВНА'
-                  : 'ЗАЩИТА ВЫКЛЮЧЕНА'}
+                {state?.service_running ? 'ЗАЩИТА АКТИВНА' : 'ЗАЩИТА ВЫКЛЮЧЕНА'}
               </span>
               {!isAuto && (
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800/90 border border-slate-700 text-cyan-300">
@@ -397,8 +381,8 @@ export default function App() {
                 <span>BOOTTIME={wfp.boottime_filters || 0}</span>
                 <span>PERSISTENT={wfp.persistent_filters || 0}</span>
                 <span>TUNNEL={wfp.tunnel_filters || 0}</span>
-                <span className={!hasPools && !state?.dpi_direct_only_active ? 'text-slate-400' : state?.service_running ? 'text-emerald-400' : 'text-amber-300'}>
-                  {!hasPools && !state?.dpi_direct_only_active ? 'ДЕАКТИВИРОВАНО · НЕТ ПУЛОВ' : `SVC=${state?.service_running ? 'RUNNING' : state?.service_exists ? 'STOPPED' : 'NOT_INSTALLED'}`}
+                <span className={!hasPools ? 'text-slate-400' : state?.service_running ? 'text-emerald-400' : 'text-amber-300'}>
+                  {!hasPools ? 'ДЕАКТИВИРОВАНО · НЕТ ПУЛОВ' : `SVC=${state?.service_running ? 'RUNNING' : state?.service_exists ? 'STOPPED' : 'NOT_INSTALLED'}`}
                 </span>
               </div>
             ) : (
@@ -501,31 +485,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Zapret Update Offer Banner on Startup */}
-      {state?.zapret?.update?.update_available && tab !== 'zapret' && (
-        <div className="px-5 py-2 bg-amber-950/60 border-b border-amber-500/35 flex items-center justify-between text-xs text-amber-100">
-          <div className="flex items-center gap-2">
-            <Zap className="w-3.5 h-3.5 text-amber-400" />
-            Доступно обновление компонента Zapret (Flowseal): <span className="font-mono font-semibold">{state.zapret.update.current_version} → {state.zapret.update.latest_version}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => setTab('zapret')}
-              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
-            >
-              Открыть DPI-Direct
-            </button>
-            <button
-              disabled={!!busyAction || state.zapret.downloading}
-              onClick={() => runAction('Обновление Zapret...', () => api.installOrUpdateZapret()).then(() => notify('Zapret (Flowseal) обновлён'))}
-              className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 disabled:opacity-50"
-            >
-              Обновить сейчас
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Pending banner */}
       {state?.pending_apply && state?.service_running && (
         <div className="px-5 py-2 bg-cyan-950/60 border-b border-cyan-500/30 flex items-center justify-between text-xs text-cyan-200">
@@ -594,7 +553,6 @@ export default function App() {
                 <span className={state?.engines?.singbox_present ? 'text-emerald-400' : 'text-amber-300'}>snc-singbox</span>
                 <span className={state?.engines?.wintun_present ? 'text-emerald-400' : 'text-rose-400'}>wintun.dll</span>
                 <span className={state?.engines?.env_guard_present ? 'text-emerald-400' : 'text-rose-400'}>env-guard</span>
-                <span className={state?.engines?.zapret_present ? 'text-amber-300' : 'text-slate-500'}>zapret/winws</span>
               </div>
             </div>
           )}
@@ -638,17 +596,6 @@ export default function App() {
             />
           )}
 
-          {tab === 'zapret' && (
-            <ZapretPanel
-              state={state}
-              runAction={runAction}
-              notify={notify}
-              refreshState={refreshState}
-              busyAction={busyAction}
-              uiMode={uiMode}
-            />
-          )}
-
           {tab === 'about' && (
             <AboutPanel
               state={state}
@@ -670,21 +617,6 @@ export default function App() {
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={!!busyAction}
-                    onClick={() => runAction('Переключение VPN...', () => api.setVPNEnabled(!vpnEnabled)).then((res) => {
-                      if (res) notify(!vpnEnabled ? 'VPN-пулы включены' : 'VPN-пулы выключены (возможен автономный DPI-Direct)')
-                    })}
-                    className={`px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition ${
-                      vpnEnabled
-                        ? 'bg-cyan-500/20 border-cyan-400/45 text-cyan-100 hover:bg-cyan-500/30'
-                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    {vpnEnabled ? 'VPN-пулы: ВКЛ' : 'VPN-пулы: ВЫКЛ'}
-                  </button>
                   <button
                     onClick={() => setShowCreatePool(true)}
                     className="px-4 py-2 rounded-xl bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-violet-100 text-xs font-semibold flex items-center gap-1.5"
@@ -880,17 +812,17 @@ export default function App() {
                         )}
                       </div>
 
-                      {/* Per-pool Strict 100% VPN switch (disables DIRECT & DPI-Direct inside this pool only) */}
+                      {/* Per-pool Strict 100% VPN switch (disables DIRECT inside this pool only) */}
                       <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <Lock className={`w-3.5 h-3.5 shrink-0 ${p.strict_vpn ? 'text-emerald-300' : 'text-slate-400'}`} />
-                            <span className="text-slate-300 font-medium">Строгий VPN-пул (без DIRECT и DPI-Direct)</span>
+                            <span className="text-slate-300 font-medium">Строгий VPN-пул (без DIRECT)</span>
                           </div>
                           <div className="text-[11px] text-slate-500 mt-0.5">
                             {p.strict_vpn
-                              ? '100% трафика и DNS этого пула идут только в VPN; DPI-Direct продолжает обслуживать DIRECT-браузеры'
-                              : 'Внутри пула действуют .ru → DIRECT и YouTube/Discord → DPI-Direct'}
+                              ? '100% трафика и DNS этого пула идут строго в VPN'
+                              : 'Внутри пула действуют правила DIRECT (.ru и Белый список)'}
                           </div>
                         </div>
                         <button
@@ -899,7 +831,7 @@ export default function App() {
                           onClick={() => runAction('Настройка строгости пула...', () => api.setPoolStrictVPN(p.id, !p.strict_vpn)).then(() => {
                             notify(!p.strict_vpn
                               ? `${p.id}: включён строгий 100% VPN (примените изменения)`
-                              : `${p.id}: возвращены правила DIRECT / DPI-Direct (примените изменения)`)
+                              : `${p.id}: возвращены правила DIRECT (примените изменения)`)
                           })}
                           className={`px-3 py-1 rounded-lg border text-[11px] font-mono font-semibold shrink-0 transition ${
                             p.strict_vpn
@@ -1404,16 +1336,6 @@ export default function App() {
                         >
                           DIRECT
                         </button>
-                        <button
-                          onClick={() => runAction('Назначение DPI-Direct...', () => api.assignAppToPool(item.exe_path, 'dpi-direct'))}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-mono transition ${
-                            curPool === 'dpi-direct'
-                              ? 'bg-amber-500/25 text-amber-100 border border-amber-400/50'
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          DPI-Direct
-                        </button>
                       </div>
                     </div>
                   )
@@ -1431,11 +1353,9 @@ export default function App() {
             const targetBadge = (tgt) => (
               tgt === 'direct'
                 ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
-                : tgt === 'dpi-direct'
-                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/40'
-                  : tgt === 'pool1'
-                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
-                    : 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                : tgt === 'pool1'
+                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+                  : 'bg-violet-500/20 text-violet-200 border-violet-400/40'
             )
             const handleZoneSubmit = async (e) => {
               e?.preventDefault()
@@ -1506,7 +1426,7 @@ export default function App() {
                   {testMatch ? (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <span className={`px-2.5 py-1 rounded-lg font-mono border font-semibold ${targetBadge(testMatch.target)}`}>
-                        → {testMatch.target === 'direct' ? 'DIRECT' : testMatch.target === 'dpi-direct' ? 'DPI-Direct' : testMatch.target}
+                        → {testMatch.target === 'direct' ? 'DIRECT' : testMatch.target}
                       </span>
                       <span className="text-slate-400 font-mono text-[11px]">
                         [{testMatch.matched_by}: {testMatch.rule_display}{testMatch.normalized && testMatch.normalized !== testHost.trim().toLowerCase() ? ` · ${testMatch.normalized}` : ''}]
@@ -1582,7 +1502,6 @@ export default function App() {
                           className="rounded-xl bg-slate-900 border border-slate-800 px-2.5 py-1.5 text-xs font-mono outline-none focus:border-cyan-400"
                         >
                           <option value="direct">DIRECT</option>
-                          <option value="dpi-direct">DPI-Direct (Zapret)</option>
                           {poolList.map((p) => (
                             <option key={p.id} value={p.id}>{p.id}</option>
                           ))}
@@ -1658,15 +1577,6 @@ export default function App() {
                             >
                               DIRECT
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => runAction('Назначение группы...', () => api.setDomainGroupTarget(g.id, 'dpi-direct'))}
-                              className={`px-2 py-0.5 rounded text-[11px] font-mono border transition ${
-                                g.target === 'dpi-direct' ? 'bg-amber-500/25 text-amber-100 border-amber-400/50' : 'border-slate-800 text-slate-400 hover:text-white'
-                              }`}
-                            >
-                              DPI-Direct
-                            </button>
                             {poolList.map((p) => (
                               <button
                                 key={p.id}
@@ -1698,7 +1608,7 @@ export default function App() {
                             {g.built_in ? (
                               <button
                                 type="button"
-                                onClick={() => runAction('Сброс списка...', () => (g.id === 'ru-whitelist' ? api.resetBuiltInWhitelist() : api.resetZapretPreset(g.id))).then(() => notify(`Встроенный пресет «${g.name}» восстановлен по умолчанию`))}
+                                onClick={() => runAction('Сброс списка...', () => api.resetBuiltInWhitelist()).then(() => notify(`Встроенный пресет «${g.name}» восстановлен по умолчанию`))}
                                 title="Восстановить стандартный список доменов пресета"
                                 className="p-1.5 rounded text-slate-400 hover:text-amber-200"
                               >
@@ -1758,7 +1668,6 @@ export default function App() {
                         className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-1.5 text-xs font-mono outline-none focus:border-cyan-400"
                       >
                         <option value="direct">DIRECT</option>
-                        <option value="dpi-direct">DPI-Direct</option>
                         {poolList.map((p) => (
                           <option key={p.id} value={p.id}>{p.id}</option>
                         ))}
@@ -1812,14 +1721,6 @@ export default function App() {
                             >
                               DIRECT
                             </button>
-                            <button
-                              onClick={() => api.upsertZoneRule(r.pattern, 'dpi-direct').then((res) => { notify(res.message); refreshState() }).catch((e) => notify(e.message, 'error'))}
-                              className={`px-2 py-0.5 rounded text-[11px] font-mono border transition ${
-                                r.target === 'dpi-direct' ? 'bg-amber-500/25 text-amber-100 border-amber-400/50' : 'border-slate-800 text-slate-400 hover:text-white'
-                              }`}
-                            >
-                              DPI-Direct
-                            </button>
                             {poolList.map((p) => (
                               <button
                                 key={p.id}
@@ -1870,7 +1771,6 @@ export default function App() {
                         className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-1.5 text-xs font-mono outline-none focus:border-violet-400"
                       >
                         <option value="direct">DIRECT</option>
-                        <option value="dpi-direct">DPI-Direct</option>
                         {poolList.map((p) => (
                           <option key={p.id} value={p.id}>{p.id}</option>
                         ))}
@@ -1904,14 +1804,6 @@ export default function App() {
                               }`}
                             >
                               DIRECT
-                            </button>
-                            <button
-                              onClick={() => api.upsertSiteRule(r.pattern, 'dpi-direct').then((res) => { notify(res.message); refreshState() }).catch((e) => notify(e.message, 'error'))}
-                              className={`px-2 py-0.5 rounded text-[11px] font-mono border transition ${
-                                r.target === 'dpi-direct' ? 'bg-amber-500/25 text-amber-100 border-amber-400/50' : 'border-slate-800 text-slate-400 hover:text-white'
-                              }`}
-                            >
-                              DPI-Direct
                             </button>
                             {poolList.map((p) => (
                               <button

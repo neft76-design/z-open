@@ -9,7 +9,6 @@ function callBackend(name, ...args) {
 export const api = {
   getDashboardState: () => callBackend('GetDashboardState'),
   setUIMode: (mode) => callBackend('SetUIMode', mode),
-  setVPNEnabled: (enabled) => callBackend('SetVPNEnabled', !!enabled),
   autoConnectKey: (raw) => callBackend('AutoConnectKey', raw),
   autoConnectClipboard: () => callBackend('AutoConnectClipboard'),
   autoConnectFile: () => callBackend('AutoConnectFile'),
@@ -65,19 +64,6 @@ export const api = {
   getSanitizedLogs: () => callBackend('GetSanitizedLogs'),
   exportLogsZip: () => callBackend('ExportLogsZip'),
   relaunchElevated: () => callBackend('RelaunchElevated'),
-  checkZapretUpdate: () => callBackend('CheckZapretUpdate'),
-  installOrUpdateZapret: () => callBackend('InstallOrUpdateZapret'),
-  removeZapretComponent: () => callBackend('RemoveZapretComponent'),
-  setZapretEnabled: (enabled) => callBackend('SetZapretEnabled', enabled),
-  setZapretStrategy: (strategyId, customArgs) => callBackend('SetZapretStrategy', strategyId || '', customArgs || ''),
-  setZapretOptions: (checkFreeze16KB, autoApplyBest, probeTestURLs) =>
-    callBackend('SetZapretOptions', !!checkFreeze16KB, !!autoApplyBest, probeTestURLs || []),
-  startZapretProbe: (mode, checkFreeze16KB, stopOnFirstPerfect, testURLs, strategyId, customArgs) =>
-    callBackend('StartZapretProbe', mode, !!checkFreeze16KB, !!stopOnFirstPerfect, testURLs || [], strategyId || '', customArgs || ''),
-  cancelZapretProbe: () => callBackend('CancelZapretProbe'),
-  getZapretProbeStatus: () => callBackend('GetZapretProbeStatus'),
-  setZapretPresetEnabled: (groupId, enabled) => callBackend('SetZapretPresetEnabled', groupId, !!enabled),
-  resetZapretPreset: (groupId) => callBackend('ResetZapretPreset', groupId),
   getAboutInfo: () => callBackend('GetAboutInfo'),
   checkAppUpdate: () => callBackend('CheckAppUpdate'),
   downloadAndInstallAppUpdate: () => callBackend('DownloadAndInstallAppUpdate'),

@@ -253,7 +253,7 @@ func (u *installerUI) run() int {
 	hCursor, _, _ := procLoadCursorW.Call(0, 32512)
 
 	clsName, _ := windows.UTF16PtrFromString("ZOpenSetupWnd")
-	title := "Установка Z Open v1.0.2 — Изолированный VPN и DPI-Direct"
+	title := "Установка Z Open v1.0.3 — Изолированный ядерный VPN"
 	if u.uninstallMode {
 		title = "Удаление Z Open"
 	}
@@ -381,7 +381,7 @@ func (u *installerUI) createControls(hwnd uintptr) {
 
 	hTitle := u.addCtrl(0, "STATIC", "Z Open — Установка клиента изолированных VPN-пулов", 24, 18, 500, 26, 0, 0)
 	_, _, _ = procSendMessageW.Call(hTitle, wmSetFont, u.hBoldFont, 1)
-	u.addCtrl(0, "STATIC", "Двухдвижковый VPN-клиент (Xray + sing-box) с DPI-Direct (Zapret): системный режим, Белый список РФ и Split-DNS.\nПосле установки слоты пулов пусты; служба не активируется до создания первого пула.", 24, 48, 500, 42, 0, 0)
+	u.addCtrl(0, "STATIC", "Двухдвижковый ядерный VPN-клиент (Xray + sing-box): системный режим, Белый список РФ и Split-DNS.\nПосле установки слоты пулов пусты; служба не активируется до создания первого пула.", 24, 48, 500, 42, 0, 0)
 
 	u.addCtrl(0, "STATIC", "Папка установки:", 24, 100, 160, 20, 0, 0)
 	u.editDir = u.addCtrl(wsExClientEdge, "EDIT", u.installDir, 24, 122, 496, 24, esAutoHScroll|wsTabStop, idEditDir)
@@ -456,7 +456,7 @@ func (u *installerUI) startAction() {
 			DesktopShortcut: withDesktop,
 			LaunchAfter:     launchAfter,
 		}, report)
-		u.finishAction("Установка Z Open v1.0.2 завершена.\nСлужбы деактивированы до настройки первого пула в мастере запуска.", err)
+		u.finishAction("Установка Z Open v1.0.3 завершена.\nСлужбы деактивированы до настройки первого пула в мастере запуска.", err)
 	}()
 }
 

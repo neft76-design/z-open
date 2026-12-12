@@ -73,6 +73,10 @@ static uint32_t g_extraTunIp1    = 0;
 static uint32_t g_lastGen        = 0;
 static LONG     g_dnsSeq         = 100;
 static int      g_envPinned      = 0;
+static CRITICAL_SECTION g_extHookLock;
+static volatile LONG g_directConnectExHooked  = 0;
+static volatile LONG g_directWSASendMsgHooked = 0;
+static volatile LONG g_shuttingDown           = 0;
 static ULONGLONG g_lastPidPollMs = 0;
 static CRITICAL_SECTION g_cfgLock;
 static int      g_locksReady     = 0;
@@ -248,7 +252,7 @@ static void apply_shm_record(const SncLiveConfig *cfg) {
         for (int i = 0; i < 3; i++) g_extraTunIf[i] = cfg->extraTunIf[i];
         for (int i = 0; i < 2; i++) g_extraXrayPid[i] = cfg->extraXrayPid[i];
         g_extraTunIp1 = cfg->extraTunIp1;
-        g_physIfIndex = cfg->physIfIndex;
+        if (cfg->physIfIndex != 0) g_physIfIndex = cfg->physIfIndex;
         if (cfg->hasHideIp) {
             g_hideKey = cfg->hideKey;
             g_hideMask = cfg->hideMask;
@@ -381,7 +385,7 @@ static void refresh_live_state(void) {
         for (int i = 0; i < 3; i++) g_extraTunIf[i] = g_liveView->extraTunIf[i];
         for (int i = 0; i < 2; i++) g_extraXrayPid[i] = g_liveView->extraXrayPid[i];
         g_extraTunIp1 = g_liveView->extraTunIp1;
-        g_physIfIndex = g_liveView->physIfIndex;
+        if (g_liveView->physIfIndex != 0) g_physIfIndex = g_liveView->physIfIndex;
         if (g_liveView->hasHideIp) {
             g_hideKey = g_liveView->hideKey;
             g_hideMask = g_liveView->hideMask;
@@ -448,6 +452,22 @@ static int enforce_pool1_socket(SOCKET s, const struct sockaddr *target) {
                     DWORD ifNet = htonl(g_physIfIndex);
                     setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char *)&ifNet, sizeof(ifNet));
                 }
+                return 0;
+            }
+            /* Allow IPv6 loopback (::1), unspecified (::), and link-local (fe80::/10); fail fast on global IPv6 so dual-stack apps immediately fall back to IPv4. */
+            int isZero = 1;
+            for (int i = 0; i < 16; i++) {
+                if (b[i] != 0) { isZero = 0; break; }
+            }
+            int isLoopback6 = 1;
+            for (int i = 0; i < 15; i++) {
+                if (b[i] != 0) { isLoopback6 = 0; break; }
+            }
+            if (b[15] != 1) isLoopback6 = 0;
+            int isLinkLocal6 = (b[0] == 0xfe && (b[1] & 0xc0) == 0x80);
+            if (!isZero && !isLoopback6 && !isLinkLocal6) {
+                WSASetLastError(WSAENETUNREACH);
+                return SOCKET_ERROR;
             }
             return 0;
         }
@@ -521,14 +541,18 @@ static int enforce_pool1_socket(SOCKET s, const struct sockaddr *target) {
 
 /* Minimal RFC-1035 DNS A query over UDP pinned strictly to an explicit interface (TUN or physical NIC). */
 static int query_single_dns_on_iface(const uint8_t *pkt, int pos, uint16_t txid, uint32_t dnsServerHostOrder, DWORD bindIfIndex, uint32_t bindLocalIpNet, uint32_t *outIPs, int maxIPs) {
-    SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, 0);
+    if (g_shuttingDown) return 0;
+
+    /* WSA_FLAG_OVERLAPPED is mandatory on Windows so SO_RCVTIMEO/SO_SNDTIMEO are honored; we also use non-blocking select() below. */
+    SOCKET s = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (s == INVALID_SOCKET) {
         s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     }
     if (s == INVALID_SOCKET) return 0;
 
-    DWORD timeoutMs = 2500;
+    DWORD timeoutMs = 750;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeoutMs, sizeof(timeoutMs));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeoutMs, sizeof(timeoutMs));
     if (bindIfIndex != 0) {
         DWORD ifNet = htonl(bindIfIndex);
         setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, (const char *)&ifNet, sizeof(ifNet));
@@ -555,11 +579,41 @@ static int query_single_dns_on_iface(const uint8_t *pkt, int pos, uint16_t txid,
         return 0;
     }
 
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+
     uint8_t resp[1024];
-    int rlen = recv(s, (char *)resp, sizeof(resp), 0);
+    int rlen = -1;
+    int gotMatch = 0;
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutMs;
+    while (!g_shuttingDown) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        ULONGLONG remMs = deadline - now;
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (long)(remMs / 1000);
+        tv.tv_usec = (long)((remMs % 1000) * 1000);
+
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) break;
+
+        int nread = recv(s, (char *)resp, sizeof(resp), 0);
+        if (nread < 0) {
+            if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+            break;
+        }
+        if (nread >= 12 && (((uint16_t)resp[0] << 8) | resp[1]) == txid) {
+            rlen = nread;
+            gotMatch = 1;
+            break;
+        }
+    }
     closesocket(s);
-    if (rlen < 12) return 0;
-    if (((uint16_t)resp[0] << 8 | resp[1]) != txid) return 0;
+    if (!gotMatch || rlen < 12) return 0;
     uint16_t qd = ((uint16_t)resp[4] << 8) | resp[5];
     uint16_t an = ((uint16_t)resp[6] << 8) | resp[7];
 
@@ -635,6 +689,7 @@ static int resolve_dns_with_servers(const char *host, const uint32_t *dnsServers
     pkt[pos++] = 0x00; pkt[pos++] = 0x01; /* QCLASS = IN */
 
     for (int i = 0; i < serverCount; i++) {
+        if (g_shuttingDown) return 0;
         int count = query_single_dns_on_iface(pkt, pos, txid, dnsServers[i], bindIfIndex, bindLocalIpNet, outIPs, maxIPs);
         if (count > 0) return count;
     }
@@ -790,7 +845,7 @@ static INT WSAAPI Hook_GetAddrInfoExW(
     refresh_live_state();
     int isMode1 = (g_mode == MODE_POOL1 && g_tunIfIndex != 0 && g_tunIP != 0);
     int isMode2 = (g_mode == MODE_POOL2 && g_physIfIndex != 0);
-    if ((!isMode1 && !isMode2) || !pName || lpOverlapped != NULL || lpCompletionRoutine != NULL) {
+    if ((!isMode1 && !isMode2) || !pName) {
         return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     }
     char hostUtf8[256];
@@ -808,6 +863,19 @@ static INT WSAAPI Hook_GetAddrInfoExW(
         if (ppResult) *ppResult = NULL;
         if (lpNameHandle) *lpNameHandle = NULL;
         return WSAHOST_NOT_FOUND;
+    }
+    if (lpOverlapped != NULL || lpCompletionRoutine != NULL) {
+        if (!pHints || pHints->ai_family == AF_UNSPEC) {
+            ADDRINFOEXW localHints;
+            if (pHints) {
+                memcpy(&localHints, pHints, sizeof(localHints));
+            } else {
+                memset(&localHints, 0, sizeof(localHints));
+            }
+            localHints.ai_family = AF_INET;
+            return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, &localHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
+        }
+        return orig_GetAddrInfoExW(pName, pServiceName, dwNameSpace, lpNspId, pHints, ppResult, timeout, lpOverlapped, lpCompletionRoutine, lpNameHandle);
     }
     if (!ppResult) return WSAEINVAL;
 
@@ -937,17 +1005,25 @@ static int WSAAPI Hook_WSAIoctl(
         dwIoControlCode == SIO_GET_EXTENSION_FUNCTION_POINTER &&
         lpvInBuffer && cbInBuffer >= sizeof(GUID) && lpvOutBuffer) {
         if (cbOutBuffer >= sizeof(LPFN_CONNECTEX) && memcmp(lpvInBuffer, &SNC_WSAID_CONNECTEX, sizeof(GUID)) == 0) {
-            LPFN_CONNECTEX *outFn = (LPFN_CONNECTEX *)lpvOutBuffer;
-            if (*outFn && *outFn != Hook_ConnectEx) {
-                orig_ConnectEx = *outFn;
-                *outFn = Hook_ConnectEx;
+            EnterCriticalSection(&g_extHookLock);
+            if (!g_directConnectExHooked) {
+                LPFN_CONNECTEX *outFn = (LPFN_CONNECTEX *)lpvOutBuffer;
+                if (*outFn && *outFn != Hook_ConnectEx) {
+                    orig_ConnectEx = *outFn;
+                    *outFn = Hook_ConnectEx;
+                }
             }
+            LeaveCriticalSection(&g_extHookLock);
         } else if (cbOutBuffer >= sizeof(LPFN_WSASENDMSG) && memcmp(lpvInBuffer, &SNC_WSAID_WSASENDMSG, sizeof(GUID)) == 0) {
-            LPFN_WSASENDMSG *outFn = (LPFN_WSASENDMSG *)lpvOutBuffer;
-            if (*outFn && *outFn != Hook_WSASendMsg) {
-                orig_WSASendMsg = *outFn;
-                *outFn = Hook_WSASendMsg;
+            EnterCriticalSection(&g_extHookLock);
+            if (!g_directWSASendMsgHooked) {
+                LPFN_WSASENDMSG *outFn = (LPFN_WSASENDMSG *)lpvOutBuffer;
+                if (*outFn && *outFn != Hook_WSASendMsg) {
+                    orig_WSASendMsg = *outFn;
+                    *outFn = Hook_WSASendMsg;
+                }
             }
+            LeaveCriticalSection(&g_extHookLock);
         }
     }
     return rc;
@@ -1502,6 +1578,62 @@ static void init_config_from_env_and_shm(void) {
     refresh_live_state();
 }
 
+static DWORD WINAPI ext_hook_init_thread(LPVOID lpParam) {
+    (void)lpParam;
+    Sleep(50);
+    if (g_shuttingDown || !GetModuleHandleW(L"ws2_32.dll")) return 0;
+
+    WSADATA wsa;
+    int needCleanup = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+
+    if (!g_shuttingDown) {
+        SOCKET tcpSock = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (tcpSock != INVALID_SOCKET) {
+            LPFN_CONNECTEX pConnectEx = NULL;
+            DWORD bytes = 0;
+            int rc = orig_WSAIoctl
+                ? orig_WSAIoctl(tcpSock, SIO_GET_EXTENSION_FUNCTION_POINTER, (LPVOID)&SNC_WSAID_CONNECTEX, sizeof(GUID), &pConnectEx, sizeof(pConnectEx), &bytes, NULL, NULL)
+                : WSAIoctl(tcpSock, SIO_GET_EXTENSION_FUNCTION_POINTER, (LPVOID)&SNC_WSAID_CONNECTEX, sizeof(GUID), &pConnectEx, sizeof(pConnectEx), &bytes, NULL, NULL);
+            if (!g_shuttingDown && rc == 0 && pConnectEx && pConnectEx != Hook_ConnectEx) {
+                LPFN_CONNECTEX tramp = NULL;
+                if (MH_CreateHook((LPVOID)pConnectEx, (LPVOID)Hook_ConnectEx, (LPVOID *)&tramp) == MH_OK) {
+                    EnterCriticalSection(&g_extHookLock);
+                    orig_ConnectEx = tramp;
+                    g_directConnectExHooked = 1;
+                    LeaveCriticalSection(&g_extHookLock);
+                    MH_EnableHook((LPVOID)pConnectEx);
+                }
+            }
+            closesocket(tcpSock);
+        }
+    }
+
+    if (!g_shuttingDown) {
+        SOCKET udpSock = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (udpSock != INVALID_SOCKET) {
+            LPFN_WSASENDMSG pWSASendMsg = NULL;
+            DWORD bytes = 0;
+            int rc = orig_WSAIoctl
+                ? orig_WSAIoctl(udpSock, SIO_GET_EXTENSION_FUNCTION_POINTER, (LPVOID)&SNC_WSAID_WSASENDMSG, sizeof(GUID), &pWSASendMsg, sizeof(pWSASendMsg), &bytes, NULL, NULL)
+                : WSAIoctl(udpSock, SIO_GET_EXTENSION_FUNCTION_POINTER, (LPVOID)&SNC_WSAID_WSASENDMSG, sizeof(GUID), &pWSASendMsg, sizeof(pWSASendMsg), &bytes, NULL, NULL);
+            if (!g_shuttingDown && rc == 0 && pWSASendMsg && pWSASendMsg != Hook_WSASendMsg) {
+                LPFN_WSASENDMSG tramp = NULL;
+                if (MH_CreateHook((LPVOID)pWSASendMsg, (LPVOID)Hook_WSASendMsg, (LPVOID *)&tramp) == MH_OK) {
+                    EnterCriticalSection(&g_extHookLock);
+                    orig_WSASendMsg = tramp;
+                    g_directWSASendMsgHooked = 1;
+                    LeaveCriticalSection(&g_extHookLock);
+                    MH_EnableHook((LPVOID)pWSASendMsg);
+                }
+            }
+            closesocket(udpSock);
+        }
+    }
+
+    if (needCleanup) WSACleanup();
+    return 0;
+}
+
 static void install_hooks(void) {
     if (MH_Initialize() != MH_OK) return;
 
@@ -1516,19 +1648,17 @@ static void install_hooks(void) {
     MH_CreateHookApi(L"iphlpapi.dll", "GetExtendedTcpTable",  Hook_GetExtendedTcpTable,  (LPVOID *)&orig_GetExtendedTcpTable);
     MH_CreateHookApi(L"iphlpapi.dll", "GetExtendedUdpTable",  Hook_GetExtendedUdpTable,  (LPVOID *)&orig_GetExtendedUdpTable);
 
-    if (g_mode == MODE_POOL1 || g_mode == MODE_POOL2) {
-        MH_CreateHookApi(L"ws2_32.dll", "connect",         Hook_connect,         (LPVOID *)&orig_connect);
-        MH_CreateHookApi(L"ws2_32.dll", "WSAConnect",      Hook_WSAConnect,      (LPVOID *)&orig_WSAConnect);
-        MH_CreateHookApi(L"ws2_32.dll", "sendto",          Hook_sendto,          (LPVOID *)&orig_sendto);
-        MH_CreateHookApi(L"ws2_32.dll", "WSASendTo",       Hook_WSASendTo,       (LPVOID *)&orig_WSASendTo);
-        MH_CreateHookApi(L"ws2_32.dll", "WSAIoctl",        Hook_WSAIoctl,        (LPVOID *)&orig_WSAIoctl);
-        MH_CreateHookApi(L"ws2_32.dll", "getaddrinfo",     Hook_getaddrinfo,     (LPVOID *)&orig_getaddrinfo);
-        MH_CreateHookApi(L"ws2_32.dll", "GetAddrInfoW",    Hook_GetAddrInfoW,    (LPVOID *)&orig_GetAddrInfoW);
-        MH_CreateHookApi(L"ws2_32.dll", "freeaddrinfo",    Hook_freeaddrinfo,    (LPVOID *)&orig_freeaddrinfo);
-        MH_CreateHookApi(L"ws2_32.dll", "FreeAddrInfoW",   Hook_FreeAddrInfoW,   (LPVOID *)&orig_FreeAddrInfoW);
-        MH_CreateHookApi(L"ws2_32.dll", "GetAddrInfoExW",  Hook_GetAddrInfoExW,  (LPVOID *)&orig_GetAddrInfoExW);
-        MH_CreateHookApi(L"ws2_32.dll", "FreeAddrInfoExW", Hook_FreeAddrInfoExW, (LPVOID *)&orig_FreeAddrInfoExW);
-    }
+    MH_CreateHookApi(L"ws2_32.dll", "connect",         Hook_connect,         (LPVOID *)&orig_connect);
+    MH_CreateHookApi(L"ws2_32.dll", "WSAConnect",      Hook_WSAConnect,      (LPVOID *)&orig_WSAConnect);
+    MH_CreateHookApi(L"ws2_32.dll", "sendto",          Hook_sendto,          (LPVOID *)&orig_sendto);
+    MH_CreateHookApi(L"ws2_32.dll", "WSASendTo",       Hook_WSASendTo,       (LPVOID *)&orig_WSASendTo);
+    MH_CreateHookApi(L"ws2_32.dll", "WSAIoctl",        Hook_WSAIoctl,        (LPVOID *)&orig_WSAIoctl);
+    MH_CreateHookApi(L"ws2_32.dll", "getaddrinfo",     Hook_getaddrinfo,     (LPVOID *)&orig_getaddrinfo);
+    MH_CreateHookApi(L"ws2_32.dll", "GetAddrInfoW",    Hook_GetAddrInfoW,    (LPVOID *)&orig_GetAddrInfoW);
+    MH_CreateHookApi(L"ws2_32.dll", "freeaddrinfo",    Hook_freeaddrinfo,    (LPVOID *)&orig_freeaddrinfo);
+    MH_CreateHookApi(L"ws2_32.dll", "FreeAddrInfoW",   Hook_FreeAddrInfoW,   (LPVOID *)&orig_FreeAddrInfoW);
+    MH_CreateHookApi(L"ws2_32.dll", "GetAddrInfoExW",  Hook_GetAddrInfoExW,  (LPVOID *)&orig_GetAddrInfoExW);
+    MH_CreateHookApi(L"ws2_32.dll", "FreeAddrInfoExW", Hook_FreeAddrInfoExW, (LPVOID *)&orig_FreeAddrInfoExW);
 
     MH_EnableHook(MH_ALL_HOOKS);
 }
@@ -1543,17 +1673,25 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_dllPathW[MAX_PATH - 1] = 0;
         InitializeCriticalSection(&g_dnsLock);
         InitializeCriticalSection(&g_cfgLock);
+        InitializeCriticalSection(&g_extHookLock);
         g_locksReady = 1;
         init_config_from_env_and_shm();
         if (g_mode != MODE_NONE) {
             install_hooks();
+            HANDLE hTh = CreateThread(NULL, 0, ext_hook_init_thread, NULL, 0, NULL);
+            if (hTh) CloseHandle(hTh);
         }
         break;
     case DLL_PROCESS_DETACH:
-        if (g_locksReady) {
+        InterlockedExchange(&g_shuttingDown, 1);
+        /* Only unhook/destroy locks on explicit FreeLibrary (lpReserved == NULL). During ExitProcess
+         * (lpReserved != NULL), sibling threads (including ext_hook_init_thread) may already have
+         * been terminated mid-operation, so calling MH_DisableHook can spin forever on MinHook's lock. */
+        if (lpReserved == NULL && g_locksReady) {
             MH_DisableHook(MH_ALL_HOOKS);
             MH_Uninitialize();
             close_live_view_locked();
+            DeleteCriticalSection(&g_extHookLock);
             DeleteCriticalSection(&g_cfgLock);
             DeleteCriticalSection(&g_dnsLock);
         }

@@ -341,7 +341,7 @@ func selectBestPhysicalUplink(routes []ipv4RouteEntry, ifaces []ifaceCandidate) 
 			continue
 		}
 		ic, ok := byIdx[r.IfIndex]
-		if !ok || !ic.Up || ic.Loopback || isVirtualTunnelIfaceName(ic.Name) {
+		if !ok || !ic.Up || !ic.HasIPv4 || ic.Loopback || isVirtualTunnelIfaceName(ic.Name) {
 			continue
 		}
 		if best == nil || r.Metric < bestMetric {

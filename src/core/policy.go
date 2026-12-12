@@ -51,25 +51,18 @@ type PoolPolicy struct {
 	Tun                        TunConfig               `json:"tun"`
 	SystemWideDefault          bool                    `json:"system_wide_default,omitempty"`
 	SystemWideStrictKillSwitch bool                    `json:"system_wide_strict_kill_switch,omitempty"`
-	DPIDirectOnly              bool                    `json:"dpi_direct_only,omitempty"`
 	Pool1StrictVPN             bool                    `json:"pool1_strict_vpn,omitempty"`
 	Pool1Apps                  []string                `json:"pool1_apps"`
-	Pool1Services     []string                `json:"pool1_services"`
-	Pool2Apps         []string                `json:"pool2_explicit_apps,omitempty"`
-	ExtraPools        []VpnPoolSpec           `json:"extra_pools,omitempty"`
-	DomainRouting     *DomainRoutingConfig    `json:"domain_routing,omitempty"`
-	DynamicAppPreset  *DynamicAppPresetConfig `json:"dynamic_app_preset,omitempty"`
-	Zapret            *ZapretPolicyConfig     `json:"zapret,omitempty"`
-	XrayExePath       string                  `json:"xray_exe_path"`
-	SingBoxExePath    string                  `json:"singbox_exe_path,omitempty"`
-	VpnServerIPs      []string                `json:"vpn_server_ips"`
-	VpnServerPort     uint16                  `json:"vpn_server_port"`
-	BlockIPv6ForPool  bool                    `json:"block_ipv6_for_pool1"`
-}
-
-// IsDPIDirectOnly reports whether the controller runs solely in standalone DPI-Direct mode without VPN pools.
-func (p *PoolPolicy) IsDPIDirectOnly() bool {
-	return p != nil && p.DPIDirectOnly
+	Pool1Services              []string                `json:"pool1_services"`
+	Pool2Apps                  []string                `json:"pool2_explicit_apps,omitempty"`
+	ExtraPools                 []VpnPoolSpec           `json:"extra_pools,omitempty"`
+	DomainRouting              *DomainRoutingConfig    `json:"domain_routing,omitempty"`
+	DynamicAppPreset           *DynamicAppPresetConfig `json:"dynamic_app_preset,omitempty"`
+	XrayExePath                string                  `json:"xray_exe_path"`
+	SingBoxExePath             string                  `json:"singbox_exe_path,omitempty"`
+	VpnServerIPs               []string                `json:"vpn_server_ips"`
+	VpnServerPort              uint16                  `json:"vpn_server_port"`
+	BlockIPv6ForPool           bool                    `json:"block_ipv6_for_pool1"`
 }
 
 // HasActiveDomainRouting reports whether domain-zone/site-exception routing is enabled.
@@ -77,40 +70,29 @@ func (p *PoolPolicy) HasActiveDomainRouting() bool {
 	return p != nil && p.DomainRouting != nil && p.DomainRouting.Enabled
 }
 
-// HasDomainDirectRules reports whether active domain routing can send any domain/site to DIRECT or DPI-Direct.
+// HasDomainDirectRules reports whether active domain routing can send any domain/site to DIRECT.
 func (p *PoolPolicy) HasDomainDirectRules() bool {
 	return p.HasActiveDomainRouting() && p.DomainRouting.HasDirectRules()
 }
 
-// HasZapretActive reports whether the parallel DPI-Direct (Flowseal/zapret) contour is enabled.
-func (p *PoolPolicy) HasZapretActive() bool {
-	return p != nil && p.Zapret != nil && p.Zapret.Enabled
-}
-
-// EffectiveDirectApps returns the deduplicated union of Pool2Apps (DIRECT) and Zapret.Apps (DPI-Direct),
-// because both bypass VPN Wintun adapters and exit directly via the physical uplink adapter.
+// EffectiveDirectApps returns the deduplicated list of Pool2Apps (DIRECT),
+// which bypass VPN Wintun adapters and exit directly via the physical uplink adapter.
 func (p *PoolPolicy) EffectiveDirectApps() []string {
 	if p == nil {
 		return nil
 	}
 	seen := make(map[string]bool, len(p.Pool2Apps))
 	out := make([]string, 0, len(p.Pool2Apps))
-	add := func(list []string) {
-		for _, raw := range list {
-			c := filepath.Clean(strings.TrimSpace(raw))
-			if c == "" {
-				continue
-			}
-			k := strings.ToLower(c)
-			if !seen[k] {
-				seen[k] = true
-				out = append(out, c)
-			}
+	for _, raw := range p.Pool2Apps {
+		c := filepath.Clean(strings.TrimSpace(raw))
+		if c == "" {
+			continue
 		}
-	}
-	add(p.Pool2Apps)
-	if p.Zapret != nil {
-		add(p.Zapret.Apps)
+		k := strings.ToLower(c)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, c)
+		}
 	}
 	return out
 }
@@ -128,9 +110,8 @@ func DefaultTunConfig() TunConfig {
 }
 
 // AllVpnPools returns the ordered slice of configured VPN pools starting with primary "pool1".
-// When DPIDirectOnly is true, no VPN pools are active.
 func (p *PoolPolicy) AllVpnPools() []VpnPoolSpec {
-	if p == nil || p.DPIDirectOnly {
+	if p == nil {
 		return nil
 	}
 	out := make([]VpnPoolSpec, 0, 1+len(p.ExtraPools))
@@ -157,7 +138,7 @@ func (p *PoolPolicy) AllVpnPools() []VpnPoolSpec {
 	return out
 }
 
-// AllVpnPoolsStrict reports whether at least one VPN pool exists and every VPN pool disables DIRECT/DPI-Direct.
+// AllVpnPoolsStrict reports whether at least one VPN pool exists and every VPN pool disables DIRECT.
 func (p *PoolPolicy) AllVpnPoolsStrict() bool {
 	pools := p.AllVpnPools()
 	if len(pools) == 0 {
@@ -176,20 +157,6 @@ func (p *PoolPolicy) Validate() error {
 	if p == nil {
 		return errors.New("nil policy")
 	}
-	if p.DPIDirectOnly {
-		if p.Zapret == nil || !p.Zapret.Enabled {
-			return errors.New("dpi_direct_only policy requires zapret.enabled=true")
-		}
-		if strings.TrimSpace(p.Zapret.InstallDir) == "" {
-			return errors.New("dpi_direct_only policy requires zapret.install_dir")
-		}
-		for _, app := range p.Zapret.Apps {
-			if err := validateWindowsExePath(app); err != nil {
-				return fmt.Errorf("invalid zapret.apps entry %q: %w", app, err)
-			}
-		}
-		return nil
-	}
 	if err := validateWindowsExePath(p.XrayExePath); err != nil {
 		return fmt.Errorf("invalid xray_exe_path: %w", err)
 	}
@@ -201,13 +168,6 @@ func (p *PoolPolicy) Validate() error {
 	for _, app := range p.Pool2Apps {
 		if err := validateWindowsExePath(app); err != nil {
 			return fmt.Errorf("invalid pool2_explicit_apps entry %q: %w", app, err)
-		}
-	}
-	if p.Zapret != nil {
-		for _, app := range p.Zapret.Apps {
-			if err := validateWindowsExePath(app); err != nil {
-				return fmt.Errorf("invalid zapret.apps entry %q: %w", app, err)
-			}
 		}
 	}
 

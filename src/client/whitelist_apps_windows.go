@@ -61,10 +61,11 @@ func BuiltInWhitelistAppDefs() []WhitelistAppPresetDef {
 
 	return []WhitelistAppPresetDef{
 		{
-			ID:       "ru-app-max",
-			Name:     "MAX (Мессенджер)",
-			Category: "messenger",
-			ExeNames: []string{"max.exe", "maxdesktop.exe"},
+			ID:             "ru-app-max",
+			Name:           "MAX (Мессенджер)",
+			Category:       "messenger",
+			ExeNames:       []string{"max.exe", "maxdesktop.exe"},
+			HelperExeNames: []string{"max-service.exe", "max_service.exe"},
 			KnownPaths: []string{
 				joinIf(localApp, `Programs\MAX\MAX.exe`),
 				joinIf(localApp, `MAX\MAX.exe`),
@@ -318,6 +319,39 @@ func detectWhitelistAppsFromCandidates(defs []WhitelistAppPresetDef, candidates 
 	return found
 }
 
+func discoverHelperPathsForApp(def WhitelistAppPresetDef, mainExe string) []string {
+	if strings.TrimSpace(mainExe) == "" || len(def.HelperExeNames) == 0 {
+		return nil
+	}
+	appDir := filepath.Dir(filepath.Clean(mainExe))
+	var found []string
+	seen := make(map[string]bool)
+	tryAdd := func(candidate string) {
+		clean := filepath.Clean(candidate)
+		if st, err := os.Stat(clean); err == nil && !st.IsDir() {
+			low := strings.ToLower(clean)
+			if !seen[low] {
+				seen[low] = true
+				found = append(found, clean)
+			}
+		}
+	}
+	entries, _ := os.ReadDir(appDir)
+	for _, helper := range def.HelperExeNames {
+		h := strings.TrimSpace(helper)
+		if h == "" {
+			continue
+		}
+		tryAdd(filepath.Join(appDir, h))
+		for _, ent := range entries {
+			if ent.IsDir() {
+				tryAdd(filepath.Join(appDir, ent.Name(), h))
+			}
+		}
+	}
+	return found
+}
+
 // buildWhitelistAppViews merges detected built-in preset apps, user custom preset apps,
 // point exclusions, explicit pool/direct overrides, and the current WhitelistTarget.
 func buildWhitelistAppViews(snap VaultData, detected map[string]string, wlTarget string) ([]WhitelistAppView, []string) {
@@ -364,6 +398,13 @@ func buildWhitelistAppViews(snap VaultData, detected map[string]string, wlTarget
 				if !seenPaths[normExe] {
 					seenPaths[normExe] = true
 					activePaths = append(activePaths, exe)
+				}
+				for _, helperPath := range discoverHelperPathsForApp(def, exe) {
+					normHelper := strings.ToLower(filepath.Clean(helperPath))
+					if !seenPaths[normHelper] {
+						seenPaths[normHelper] = true
+						activePaths = append(activePaths, helperPath)
+					}
 				}
 			} else if snap.IsSystemWide() {
 				eff = "auto"

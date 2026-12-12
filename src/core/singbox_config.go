@@ -202,12 +202,6 @@ func BuildSingBoxConfigWithOptions(tun TunConfig, serverAddr string, outbound *V
 		if t == "direct" {
 			return "direct"
 		}
-		if t == TargetDPIDirect {
-			if opts.ZapretActive {
-				return "direct"
-			}
-			return "proxy"
-		}
 		if t == "" || t == selfID {
 			return "proxy"
 		}
@@ -215,6 +209,13 @@ func BuildSingBoxConfigWithOptions(tun TunConfig, serverAddr string, outbound *V
 			return t
 		}
 		return "proxy"
+	}
+	hasPeerRelay := false
+	for pid, port := range relayPorts {
+		if pid != selfID && port > 0 {
+			hasPeerRelay = true
+			break
+		}
 	}
 
 	inbounds := []any{tunIn}
@@ -235,7 +236,7 @@ func BuildSingBoxConfigWithOptions(tun TunConfig, serverAddr string, outbound *V
 
 	if opts.StrictVPN {
 		selfPort := relayPorts[selfID]
-		if selfPort > 0 {
+		if selfPort > 0 && hasPeerRelay {
 			inbounds = append(inbounds, map[string]any{
 				"type":        "socks",
 				"tag":         "relay-in",
@@ -277,7 +278,7 @@ func BuildSingBoxConfigWithOptions(tun TunConfig, serverAddr string, outbound *V
 		drCopy.NormalizeDefaults()
 
 		selfPort := relayPorts[selfID]
-		if selfPort > 0 {
+		if selfPort > 0 && hasPeerRelay {
 			inbounds = append(inbounds, map[string]any{
 				"type":        "socks",
 				"tag":         "relay-in",
